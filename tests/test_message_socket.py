@@ -21,7 +21,7 @@ class TestSocketMessageFlow(unittest.TestCase):
         from app import create_app
         from app.db import db
         from app.extensions.extensions import socketio
-        from app.services import auth_service, message_service
+        from app.services import auth_service, message_service, notification_service
         from app.repositories import message_repository
         from app.extensions import redis_client as redis_module
         import app.routes.contact_routes as contact_routes
@@ -46,6 +46,7 @@ class TestSocketMessageFlow(unittest.TestCase):
         cls.fake_redis = FakeRedis()
         cls.redis_patches = [
             patch.object(message_repository, "redis_client", cls.fake_redis),
+            patch.object(notification_service, "redis_client", cls.fake_redis),
             patch.object(redis_module, "redis_client", cls.fake_redis),
             patch.object(contact_routes, "r", cls.fake_redis),
         ]
