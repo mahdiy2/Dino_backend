@@ -10,6 +10,7 @@ from flask_jwt_extended import JWTManager, create_access_token
 from app.db import db
 from app.routes.auth_routes import auth_bp
 from app.routes.activity_notification_routes import activity_notification_bp
+from app.routes.contact_routes import contact_bp
 from app.routes.message_routes import message_bp
 from app.routes.web_session import COOKIE_NAME, WebSession
 
@@ -26,6 +27,7 @@ class WebSessionTest(unittest.TestCase):
         app.register_blueprint(auth_bp, url_prefix="/api/auth")
         app.register_blueprint(activity_notification_bp, url_prefix="/api/activity-notifications")
         app.register_blueprint(message_bp, url_prefix="/api/messages")
+        app.register_blueprint(contact_bp, url_prefix="/api/contacts")
         self.context = app.app_context()
         self.context.push()
         self.addCleanup(self.context.pop)
@@ -173,3 +175,16 @@ class WebSessionTest(unittest.TestCase):
             )
             self.assertEqual(accepted.status_code, 200)
             consume.assert_called_with("native-user")
+
+    def test_browser_can_load_its_paginated_inbox_contacts(self):
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        payload = {"contacts": [], "page": 2, "limit": 20, "total": 0}
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
+                patch("app.routes.contact_routes.contact_service.get_contacts_with_message_status",
+                      return_value=payload) as contacts:
+            self.assertEqual(self.sign_in().status_code, 200)
+            response = self.client.get("/api/contacts?detailed=true&page=2", base_url=self.origin)
+            self.assertEqual(response.json, payload)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            contacts.assert_called_once_with("mina", page=2, limit=20)

@@ -26,9 +26,9 @@ def add_contact():
         return jsonify({"error": str(e)}), 400
 
 @contact_bp.route("", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_contacts():
-    username = get_jwt_identity()
+    username = feature_identity()
     detailed = request.args.get("detailed", "").strip().lower()
     if detailed in ("1", "true", "yes"):
         try:
