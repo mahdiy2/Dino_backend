@@ -71,6 +71,7 @@ def process_notification_task(payload):
 
     key_file, subject = config
     retry = False
+    from py_vapid import VapidException
     from pywebpush import WebPushException
 
     for subscription in subscriptions:
@@ -91,7 +92,7 @@ def process_notification_task(payload):
                 current_app.logger.warning("Web Push provider rejected a notification with HTTP %s", status)
         except OSError:
             retry = True
-        except ValueError:
+        except (VapidException, ValueError):
             current_app.logger.warning("Web Push signing or encryption configuration rejected a notification")
     db.session.commit()
     if retry:
