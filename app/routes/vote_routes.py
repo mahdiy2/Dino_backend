@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services.vote_service import vote
 from app.services import activity_notification_service
@@ -7,9 +7,9 @@ from app.services import activity_notification_service
 vote_bp = Blueprint("votes", __name__)
 
 @vote_bp.route("/votes", methods=["POST"])
-@jwt_required()
+@feature_session()
 def vote_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     data = request.get_json()
 
     target_type = data.get("target_type")

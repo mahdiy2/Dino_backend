@@ -1,5 +1,5 @@
 from flask import Blueprint, jsonify, request
-from flask_jwt_extended import get_jwt_identity, jwt_required
+from app.routes.web_session import feature_identity, feature_session
 
 from app.extensions.extensions import socketio
 from app.services import block_service
@@ -9,9 +9,9 @@ block_bp = Blueprint("blocks", __name__)
 
 
 @block_bp.route("/blocks/<username>", methods=["POST"])
-@jwt_required()
+@feature_session()
 def block_user(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     try:
         result = block_service.block_by_username(requester, username)
@@ -45,9 +45,9 @@ def block_user(username):
 
 
 @block_bp.route("/blocks/<username>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def unblock_user(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     try:
         result = block_service.unblock_by_username(requester, username)
@@ -67,9 +67,9 @@ def unblock_user(username):
 
 
 @block_bp.route("/blocks", methods=["GET"])
-@jwt_required()
+@feature_session()
 def list_blocked_users():
-    requester = get_jwt_identity()
+    requester = feature_identity()
     page = max(1, int(request.args.get("page", default=1, type=int) or 1))
     limit = max(1, int(request.args.get("limit", default=20, type=int) or 20))
 

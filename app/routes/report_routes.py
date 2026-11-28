@@ -1,5 +1,5 @@
 from flask import Blueprint, jsonify, request
-from flask_jwt_extended import get_jwt_identity, jwt_required
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services import report_service
 
@@ -13,9 +13,9 @@ def list_report_types():
 
 
 @report_bp.route("/posts/<int:post_id>/reports", methods=["POST"])
-@jwt_required()
+@feature_session()
 def create_post_report(post_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON body"}), 400

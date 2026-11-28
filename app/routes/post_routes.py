@@ -1,6 +1,7 @@
 from flask import Blueprint, request, jsonify
 from app.services.media_submission_replay import run_media_submission
 from flask_jwt_extended import get_jwt_identity, jwt_required
+from app.routes.web_session import feature_identity, feature_session
 from app.services.post_service import (
     ConcurrentPostUploadError,
     MediaStorageError,
@@ -252,9 +253,9 @@ def create_post():
 
 
 @post_bp.route("/posts", methods=["GET"])
-@jwt_required(optional=True)
+@feature_session(optional=True)
 def list_posts():
-    viewer_username = get_jwt_identity()
+    viewer_username = feature_identity()
     page = request.args.get("page", default=1, type=int)
     limit = request.args.get("limit", default=10, type=int)
     try:
@@ -272,9 +273,9 @@ def list_posts():
 
 
 @post_bp.route("/posts/feed", methods=["GET"])
-@jwt_required(optional=True)
+@feature_session(optional=True)
 def list_feed():
-    viewer_username = get_jwt_identity()
+    viewer_username = feature_identity()
     limit = request.args.get("limit", default=20, type=int)
     mode = request.args.get("mode")
     cursor = request.args.get("cursor")
@@ -300,9 +301,9 @@ def list_feed():
 
 
 @post_bp.route("/posts/<int:post_id>", methods=["GET"])
-@jwt_required(optional=True)
+@feature_session(optional=True)
 def get_post_detail(post_id):
-    viewer_username = get_jwt_identity()
+    viewer_username = feature_identity()
 
     try:
         post = get_post(post_id, viewer_username=viewer_username)
@@ -312,9 +313,9 @@ def get_post_detail(post_id):
 
 
 @post_bp.route("/posts/<int:post_id>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def delete_post(post_id):
-    username = get_jwt_identity()
+    username = feature_identity()
 
     try:
         delete_post_by_username(post_id=post_id, username=username)

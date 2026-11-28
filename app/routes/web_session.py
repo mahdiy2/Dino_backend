@@ -2,9 +2,11 @@ import hashlib
 import os
 import secrets
 import time
+from functools import wraps
 from urllib.parse import urlsplit
 
-from flask import jsonify, request
+from flask import g, jsonify, make_response, request
+from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 
 from app.db import db
 from app.repositories import user_repository
@@ -67,6 +69,34 @@ def browser_identity(require_origin=False):
         if user and not getattr(user, "is_suspended", False):
             return user.username, None
     return None, _reply({"error": "Sign-in required"}, 401)
+
+
+def feature_session(*, optional=False):
+    """Accept an existing browser session on explicitly opted-in feature routes."""
+    def decorate(handler):
+        @wraps(handler)
+        def wrapped(*args, **kwargs):
+            settings = _settings()
+            has_browser_cookie = settings is not None and settings[1] in request.cookies
+            if request.headers.get("Authorization") is not None or not has_browser_cookie:
+                verify_jwt_in_request(optional=optional)
+                g.feature_username = get_jwt_identity()
+                return handler(*args, **kwargs)
+
+            username, error = browser_identity(require_origin=request.method not in {"GET", "HEAD"})
+            if error is not None:
+                return error
+            g.feature_username = username
+            response = handler(*args, **kwargs)
+            response = make_response(response)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        return wrapped
+    return decorate
+
+
+def feature_identity():
+    return g.feature_username
 
 
 def handle_web_session():

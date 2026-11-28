@@ -2152,6 +2152,68 @@ class TestApiRoutes(unittest.TestCase):
             )
         )
 
+    def test_signed_in_browser_feed_account_and_activity_workflow(self):
+        origin = "https://secmessage.example"
+        self._register("alice")
+        self._register("bob")
+        native = self._auth_header("alice")
+        author = self.app.test_client()
+        reader = self.app.test_client()
+        origin_header = {"Origin": origin}
+
+        with patch.dict(os.environ, {"WEB_SESSION_ORIGIN": origin}):
+            for client, username in ((author, "alice"), (reader, "bob")):
+                sign_in = client.post(
+                    "/api/auth/web-session", base_url=origin, headers=origin_header,
+                    json={"username": username, "password": "pass123"},
+                )
+                self.assertEqual(sign_in.status_code, 200)
+
+            seed = author.post("/api/posts", base_url=origin, headers=native, json={"text": "Migration fixture"})
+            self.assertEqual(seed.status_code, 201)
+            post_id = seed.json["post_id"]
+            post_path = f"/api/posts/{post_id}"
+
+            following = reader.post("/api/follows/alice", base_url=origin, headers=origin_header)
+            self.assertEqual(following.status_code, 200)
+            feed = reader.get("/api/posts/feed?mode=followers", base_url=origin)
+            self.assertEqual(feed.status_code, 200)
+            self.assertEqual([post["id"] for post in feed.json["posts"]], [post_id])
+            self.assertEqual(reader.get(post_path, base_url=origin).status_code, 200)
+            self.assertEqual(reader.get("/api/search?q=Migration", base_url=origin).status_code, 200)
+
+            profile = reader.put(
+                "/api/profiles/me", base_url=origin, headers=origin_header,
+                json={"name": "Bob Browser", "bio": "Edited from a browser session"},
+            )
+            self.assertEqual(profile.status_code, 200)
+            self.assertEqual(profile.json["name"], "Bob Browser")
+            self.assertEqual(author.get("/api/profiles/bob", base_url=origin).json["name"], "Bob Browser")
+
+            comment = reader.post(post_path + "/comments", base_url=origin, headers=origin_header, json={"text": "Hello"})
+            self.assertEqual(comment.status_code, 201)
+            activity = author.get("/api/activity-notifications", base_url=origin)
+            self.assertEqual(activity.status_code, 200)
+            notification = next(item for item in activity.json["notifications"] if item["kind"] == "comment")
+            reply = author.post(
+                post_path + "/comments", base_url=origin, headers=origin_header,
+                json={"text": "Thanks", "parent_id": notification["extra"]["comment_id"]},
+            )
+            self.assertEqual(reply.status_code, 201)
+            unread = author.get("/api/activity-notifications/unread-count", base_url=origin)
+            self.assertGreater(unread.json["unread_count"], 0)
+            read = author.post("/api/activity-notifications/mark-read", base_url=origin, headers=origin_header, json={})
+            self.assertEqual(read.status_code, 200)
+            self.assertEqual(author.get("/api/activity-notifications/unread-count", base_url=origin).json["unread_count"], 0)
+
+            report = reader.post(
+                post_path + "/reports", base_url=origin, headers=origin_header, json={"report_type": "spam"},
+            )
+            self.assertEqual(report.status_code, 201)
+            self.assertEqual(reader.delete(post_path, base_url=origin, headers=origin_header).status_code, 403)
+            self.assertEqual(author.delete(post_path, base_url=origin, headers=origin_header).status_code, 200)
+            self.assertEqual(reader.get(post_path, base_url=origin).status_code, 404)
+
     def test_posts_feed_followers_mode_requires_authentication(self):
         response = self.client.get("/api/posts/feed?mode=followers")
         self.assertEqual(response.status_code, 401)

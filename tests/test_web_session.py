@@ -5,9 +5,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from flask import Flask
+from flask_jwt_extended import JWTManager, create_access_token
 
 from app.db import db
 from app.routes.auth_routes import auth_bp
+from app.routes.activity_notification_routes import activity_notification_bp
 from app.routes.web_session import COOKIE_NAME, WebSession
 
 
@@ -17,9 +19,11 @@ class WebSessionTest(unittest.TestCase):
 
     def setUp(self):
         app = Flask(__name__)
-        app.config.update(SQLALCHEMY_DATABASE_URI="sqlite://")
+        app.config.update(SQLALCHEMY_DATABASE_URI="sqlite://", JWT_SECRET_KEY="test-signing-key-for-web-session-fixtures")
+        JWTManager(app)
         db.init_app(app)
         app.register_blueprint(auth_bp, url_prefix="/api/auth")
+        app.register_blueprint(activity_notification_bp, url_prefix="/api/activity-notifications")
         self.context = app.app_context()
         self.context.push()
         self.addCleanup(self.context.pop)
@@ -89,3 +93,52 @@ class WebSessionTest(unittest.TestCase):
             accepted = self.client.post(path, base_url=self.origin, headers={"Origin": self.origin}, json={"password": "fixture", "public_key": "replacement"})
             self.assertEqual(accepted.status_code, 200)
             rotate.assert_called_once_with(username="mina", public_key="replacement")
+
+    def test_feature_routes_use_cookie_identity_and_require_origin_for_writes(self):
+        base = "/api/activity-notifications"
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
+                patch("app.routes.activity_notification_routes.activity_notification_service.get_unread_count", return_value=2) as unread, \
+                patch("app.routes.activity_notification_routes.activity_notification_service.mark_notifications_read", return_value=2) as mark:
+            self.assertEqual(self.sign_in().status_code, 200)
+            read = self.client.get(base + "/unread-count", base_url=self.origin)
+            self.assertEqual(read.json, {"unread_count": 2})
+            self.assertEqual(read.headers["Cache-Control"], "no-store")
+            unread.assert_called_once_with("mina")
+
+            for headers in ({}, {"Origin": "https://other.example"}):
+                with self.subTest(headers=headers):
+                    rejected = self.client.post(base + "/mark-read", base_url=self.origin, headers=headers, json={})
+                    self.assertEqual(rejected.status_code, 403)
+            mark.assert_not_called()
+
+            accepted = self.client.post(
+                base + "/mark-read", base_url=self.origin, headers={"Origin": self.origin},
+                json={"notification_ids": [1, 2]},
+            )
+            self.assertEqual(accepted.json, {"updated": 2})
+            mark.assert_called_once_with("mina", [1, 2])
+
+            token = create_access_token(identity="native-user")
+            accepted = self.client.post(
+                base + "/mark-read", base_url=self.origin, headers={"Authorization": f"Bearer {token}"}, json={},
+            )
+            self.assertEqual(accepted.status_code, 200)
+            mark.assert_called_with("native-user", None)
+
+    def test_feature_routes_reject_expired_and_revoked_cookies(self):
+        path = "/api/activity-notifications/unread-count"
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
+            self.assertEqual(self.sign_in().status_code, 200)
+            WebSession.query.one().expires_at = int(time.time()) - 1
+            db.session.commit()
+            self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
+
+            self.assertEqual(self.sign_in().status_code, 200)
+            cookie = self.client.get_cookie(COOKIE_NAME, domain="secmessage.example")
+            self.client.delete(self.path, base_url=self.origin, headers={"Origin": self.origin})
+            self.client.set_cookie(COOKIE_NAME, cookie.value, domain="secmessage.example")
+            self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)

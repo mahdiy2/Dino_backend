@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services import comment_service
 from app.services.comment_service import add_comment
@@ -11,9 +11,9 @@ comment_bp = Blueprint("comments", __name__)
 
 
 @comment_bp.route("/posts/<int:post_id>/comments", methods=["POST"])
-@jwt_required()
+@feature_session()
 def create_comment(post_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     text = request.json.get("text")
     parent_id = request.json.get("parent_id")
 
@@ -64,9 +64,9 @@ def list_comments(post_id):
 
 
 @comment_bp.route("/comments/<int:comment_id>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def delete_comment(comment_id):
-    username = get_jwt_identity()
+    username = feature_identity()
 
     try:
         comment_service.delete_comment_by_username(comment_id=comment_id, username=username)

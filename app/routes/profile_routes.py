@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
 from app.services.media_submission_replay import run_media_submission
-from flask_jwt_extended import get_jwt_identity, jwt_required
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services import profile_service
 
@@ -20,9 +20,9 @@ def _parse_truthy_flag(raw_value):
 
 
 @profile_bp.route("/profiles/me", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_my_profile():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         return jsonify(
             profile_service.get_profile_by_username(
@@ -36,14 +36,14 @@ def get_my_profile():
 REFERRAL_FEATURE_ENABLED = False
 
 @profile_bp.route("/profiles/me/referral", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_my_referral_summary():
     if not REFERRAL_FEATURE_ENABLED:
         return jsonify({
             "error": "این بخش به صورت موقت غیر فعال شده است"
         }), 503
 
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         payload = profile_service.get_referral_summary(username=username)
         return jsonify(payload), 200
@@ -52,9 +52,9 @@ def get_my_referral_summary():
 
 
 @profile_bp.route("/profiles/me", methods=["PUT"])
-@jwt_required()
+@feature_session()
 def update_my_profile():
-    username = get_jwt_identity()
+    username = feature_identity()
 
     content_type = (request.content_type or "").lower()
     name = None
@@ -108,9 +108,9 @@ def update_my_profile():
 
 
 @profile_bp.route("/profiles/me", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def delete_my_account():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         profile_service.delete_account(username=username)
         return jsonify({"message": "Account deleted permanently"}), 200
@@ -119,9 +119,9 @@ def delete_my_account():
 
 
 @profile_bp.route("/profiles/<username>", methods=["GET"])
-@jwt_required(optional=True)
+@feature_session(optional=True)
 def get_profile(username):
-    viewer_username = get_jwt_identity()
+    viewer_username = feature_identity()
     try:
         return jsonify(
             profile_service.get_profile_by_username(
@@ -134,9 +134,9 @@ def get_profile(username):
 
 
 @profile_bp.route("/profiles/<username>/posts", methods=["GET"])
-@jwt_required(optional=True)
+@feature_session(optional=True)
 def get_profile_posts(username):
-    viewer_username = get_jwt_identity()
+    viewer_username = feature_identity()
     page = request.args.get("page", default=1, type=int)
     limit = request.args.get("limit", default=10, type=int)
 

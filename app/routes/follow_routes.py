@@ -1,5 +1,5 @@
 from flask import Blueprint, jsonify, request
-from flask_jwt_extended import get_jwt_identity, jwt_required
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services import follow_service
 from app.services import activity_notification_service
@@ -9,9 +9,9 @@ follow_bp = Blueprint("follows", __name__)
 
 
 @follow_bp.route("/follows/<username>", methods=["POST"])
-@jwt_required()
+@feature_session()
 def follow_user(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     try:
         created = follow_service.follow_by_username(requester, username)
@@ -33,9 +33,9 @@ def follow_user(username):
 
 
 @follow_bp.route("/follows/<username>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def unfollow_user(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     try:
         removed = follow_service.unfollow_by_username(requester, username)
@@ -57,9 +57,9 @@ def unfollow_user(username):
 
 
 @follow_bp.route("/follows/me/followers/<username>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def remove_follower(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     try:
         removed = follow_service.remove_follower_by_username(requester, username)
@@ -75,9 +75,9 @@ def remove_follower(username):
 
 
 @follow_bp.route("/follows/<username>/status", methods=["GET"])
-@jwt_required()
+@feature_session()
 def follow_status(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     try:
         is_following = follow_service.get_follow_status_by_username(requester, username)
