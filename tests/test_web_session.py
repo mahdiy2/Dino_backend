@@ -254,3 +254,21 @@ class WebSessionTest(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 403)
             upload.assert_not_called()
+
+    def test_native_attachment_replay_rejects_a_mismatched_account(self):
+        token = create_access_token(identity="mina")
+        authorization = {"Authorization": f"Bearer {token}"}
+        with patch("app.routes.message_routes.run_media_submission", return_value=("", 201)) as upload:
+            path = "/api/messages/attachments"
+            unauthorized = self.client.post(
+                path, base_url=self.origin,
+                headers={**authorization, "X-Dino-Expected-Account": "other"},
+            )
+            self.assertEqual(unauthorized.status_code, 403)
+            upload.assert_not_called()
+            accepted = self.client.post(
+                path, base_url=self.origin,
+                headers={**authorization, "X-Dino-Expected-Account": "mina"},
+            )
+            self.assertEqual(accepted.status_code, 201)
+            upload.assert_called_once()

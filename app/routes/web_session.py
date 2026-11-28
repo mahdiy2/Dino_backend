@@ -76,11 +76,14 @@ def feature_session(*, optional=False, writes_on_read=None):
     def decorate(handler):
         @wraps(handler)
         def wrapped(*args, **kwargs):
+            expected_account = request.headers.get("X-Dino-Expected-Account")
             settings = _settings()
             has_browser_cookie = settings is not None and settings[1] in request.cookies
             if request.headers.get("Authorization") is not None or not has_browser_cookie:
                 verify_jwt_in_request(optional=optional)
                 g.feature_username = get_jwt_identity()
+                if expected_account is not None and g.feature_username != expected_account:
+                    return _reply({"error": "Signed-in account changed"}, 403)
                 return handler(*args, **kwargs)
 
             requires_origin = request.method not in {"GET", "HEAD"} or (
@@ -89,7 +92,6 @@ def feature_session(*, optional=False, writes_on_read=None):
             username, error = browser_identity(require_origin=requires_origin)
             if error is not None:
                 return error
-            expected_account = request.headers.get("X-Dino-Expected-Account")
             if expected_account is not None and username != expected_account:
                 return _reply({"error": "Signed-in account changed"}, 403)
             g.feature_username = username
