@@ -241,3 +241,16 @@ class WebSessionTest(unittest.TestCase):
             self.assertEqual(self.client.delete(self.path, base_url=self.origin, headers=post_headers).status_code, 200)
             self.client.set_cookie(COOKIE_NAME, current_cookie.value, domain="secmessage.example")
             self.assertEqual(self.client.post(connected, base_url=self.origin, headers=post_headers, data="40{}").status_code, 401)
+
+    def test_browser_message_upload_rejects_a_changed_account(self):
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
+                patch("app.routes.message_routes.run_media_submission") as upload:
+            self.assertEqual(self.sign_in().status_code, 200)
+            response = self.client.post(
+                "/api/messages/attachments", base_url=self.origin,
+                headers={"Origin": self.origin, "X-Dino-Expected-Account": "other"},
+            )
+            self.assertEqual(response.status_code, 403)
+            upload.assert_not_called()

@@ -89,6 +89,9 @@ def feature_session(*, optional=False, writes_on_read=None):
             username, error = browser_identity(require_origin=requires_origin)
             if error is not None:
                 return error
+            expected_account = request.headers.get("X-Dino-Expected-Account")
+            if expected_account is not None and username != expected_account:
+                return _reply({"error": "Signed-in account changed"}, 403)
             g.feature_username = username
             response = handler(*args, **kwargs)
             response = make_response(response)
