@@ -1,5 +1,6 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.routes.web_session import feature_identity, feature_session
 from app.services import contact_service
 from app.services import follow_service
 from app.services import block_service
@@ -61,9 +62,9 @@ def get_contacts_delta():
     return jsonify(contact_service.get_contacts_delta(username, users))
 
 @contact_bp.route("/<username>/public-key", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_contact_public_key(username):
-    requester = get_jwt_identity()
+    requester = feature_identity()
 
     user = User.query.filter_by(username=username).first()
     if not user:

@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services import group_service
 from app.services.group_service import (
@@ -21,9 +21,9 @@ group_bp = Blueprint("groups", __name__)
 
 
 @group_bp.route("", methods=["POST"])
-@jwt_required()
+@feature_session()
 def create_group():
-    username = get_jwt_identity()
+    username = feature_identity()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON body"}), 400
@@ -46,9 +46,9 @@ def create_group():
 
 
 @group_bp.route("", methods=["GET"])
-@jwt_required()
+@feature_session()
 def list_groups():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         groups = group_service.get_user_groups(username)
         return jsonify({"groups": groups})
@@ -57,9 +57,9 @@ def list_groups():
 
 
 @group_bp.route("/public-room", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_public_room_status():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         payload = group_service.get_public_room_status(username)
         return jsonify(payload), 200
@@ -68,9 +68,9 @@ def get_public_room_status():
 
 
 @group_bp.route("/public-room/join", methods=["POST"])
-@jwt_required()
+@feature_session()
 def join_public_room():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         payload = group_service.join_public_room(username)
         return jsonify(payload), 200
@@ -79,9 +79,9 @@ def join_public_room():
 
 
 @group_bp.route("/unread", methods=["GET"])
-@jwt_required()
+@feature_session()
 def unread_group_messages():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         summary = group_service.get_group_unread_summary(username)
         return jsonify(summary), 200
@@ -90,9 +90,9 @@ def unread_group_messages():
 
 
 @group_bp.route("/<int:group_id>", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_group(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         group = group_service.get_group_detail(username, group_id)
         return jsonify({"group": group})
@@ -103,9 +103,9 @@ def get_group(group_id):
 
 
 @group_bp.route("/<int:group_id>/members", methods=["GET"])
-@jwt_required()
+@feature_session()
 def list_group_members(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         members_payload = group_service.get_group_members(username, group_id)
         return jsonify(members_payload), 200
@@ -116,9 +116,9 @@ def list_group_members(group_id):
 
 
 @group_bp.route("/<int:group_id>/online-users", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_group_online_users(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         # Reuse group detail auth checks to ensure the requester belongs to this group.
         group_service.get_group_detail(username, group_id)
@@ -134,9 +134,9 @@ def get_group_online_users(group_id):
 
 
 @group_bp.route("/<int:group_id>/members", methods=["POST"])
-@jwt_required()
+@feature_session()
 def add_member(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON body"}), 400
@@ -198,9 +198,9 @@ def add_member(group_id):
 
 
 @group_bp.route("/<int:group_id>/members/<target_username>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def remove_member(group_id, target_username):
-    username = get_jwt_identity()
+    username = feature_identity()
     normalized_target = (target_username or "").strip()
     try:
         group_service.remove_member_from_group(username, group_id, normalized_target)
@@ -241,9 +241,9 @@ def remove_member(group_id, target_username):
 
 
 @group_bp.route("/<int:group_id>/leave", methods=["POST"])
-@jwt_required()
+@feature_session()
 def leave_group(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         group_service.remove_member_from_group(username, group_id, username)
         message_service.purge_group_delivery_for_user(group_id, username)
@@ -279,9 +279,9 @@ def leave_group(group_id):
 
 
 @group_bp.route("/<int:group_id>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def delete_group(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         from app.repositories import group_repository
 
@@ -305,9 +305,9 @@ def delete_group(group_id):
 
 
 @group_bp.route("/<int:group_id>/attachments", methods=["POST"])
-@jwt_required()
+@feature_session()
 def upload_group_attachment(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
 
     from app.repositories import user_repository
     user = user_repository.get_by_username(username)
@@ -339,9 +339,9 @@ def upload_group_attachment(group_id):
 
 
 @group_bp.route("/mutual-followers", methods=["GET"])
-@jwt_required()
+@feature_session()
 def mutual_followers():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         page = int(request.args.get("page", 1))
     except (TypeError, ValueError):

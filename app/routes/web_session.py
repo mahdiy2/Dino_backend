@@ -71,7 +71,7 @@ def browser_identity(require_origin=False):
     return None, _reply({"error": "Sign-in required"}, 401)
 
 
-def feature_session(*, optional=False):
+def feature_session(*, optional=False, writes_on_read=None):
     """Accept an existing browser session on explicitly opted-in feature routes."""
     def decorate(handler):
         @wraps(handler)
@@ -83,7 +83,10 @@ def feature_session(*, optional=False):
                 g.feature_username = get_jwt_identity()
                 return handler(*args, **kwargs)
 
-            username, error = browser_identity(require_origin=request.method not in {"GET", "HEAD"})
+            requires_origin = request.method not in {"GET", "HEAD"} or (
+                writes_on_read is not None and writes_on_read()
+            )
+            username, error = browser_identity(require_origin=requires_origin)
             if error is not None:
                 return error
             g.feature_username = username

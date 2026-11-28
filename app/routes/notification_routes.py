@@ -1,13 +1,13 @@
 from flask import Blueprint, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.routes.web_session import feature_identity, feature_session
 from app.services import notification_service
 
 notification_bp = Blueprint("notifications", __name__)
 
 
 @notification_bp.route("/unread", methods=["GET"])
-@jwt_required()
+@feature_session()
 def unread():
-    username = get_jwt_identity()
+    username = feature_identity()
     summary = notification_service.get_unread_summary(username)
     return jsonify(summary)

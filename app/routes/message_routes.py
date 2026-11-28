@@ -1,5 +1,5 @@
 from flask import Blueprint, jsonify, request
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.routes.web_session import feature_identity, feature_session
 from app.services import message_service
 from app.services.media_submission_replay import run_media_submission
 
@@ -7,7 +7,7 @@ message_bp = Blueprint("messages", __name__)
 
 
 @message_bp.route("/send", methods=["POST"])
-@jwt_required()
+@feature_session()
 def send():
     return jsonify({
         "error": "HTTP send is deprecated. Use socket event 'send_message'."
@@ -20,9 +20,9 @@ def media_submission_capabilities():
 
 
 @message_bp.route("/attachments", methods=["POST"])
-@jwt_required()
+@feature_session()
 def upload_attachment():
-    username = get_jwt_identity()
+    username = feature_identity()
     file = request.files.get("file") or request.files.get("attachment")
 
     def execute(submission):
@@ -43,12 +43,15 @@ def upload_attachment():
     return run_media_submission(username, "private-attachment", execute)
 
 
+def _consumes_inbox():
+    return request.args.get("consume", "").strip().lower() in ("1", "true", "yes")
+
+
 @message_bp.route("/inbox", methods=["GET"])
-@jwt_required()
+@feature_session(writes_on_read=_consumes_inbox)
 def inbox():
-    username = get_jwt_identity()
-    consume = request.args.get("consume", "").strip().lower()
-    if consume in ("1", "true", "yes"):
+    username = feature_identity()
+    if _consumes_inbox():
         messages = message_service.receive_messages(username)
     else:
         messages = message_service.peek_messages(username)
@@ -56,9 +59,9 @@ def inbox():
 
 
 @message_bp.route("/history/private/<chat_id>", methods=["GET"])
-@jwt_required()
+@feature_session()
 def private_history(chat_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     chat_id = (chat_id or "").strip()
     if not chat_id:
         return jsonify({"error": "chat_id is required"}), 400
@@ -86,9 +89,9 @@ def private_history(chat_id):
 
 
 @message_bp.route("/history/group/<int:group_id>", methods=["GET"])
-@jwt_required()
+@feature_session()
 def group_history(group_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         limit = int(request.args.get("limit", 50))
     except (TypeError, ValueError):
@@ -120,9 +123,9 @@ def group_history(group_id):
 
 
 @message_bp.route("/reactions", methods=["POST"])
-@jwt_required()
+@feature_session()
 def react_to_message():
-    username = get_jwt_identity()
+    username = feature_identity()
     body = request.get_json(silent=True) or {}
     message_id = body.get("message_id")
     emoji = body.get("emoji")

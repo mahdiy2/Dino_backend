@@ -10,6 +10,7 @@ from flask_jwt_extended import JWTManager, create_access_token
 from app.db import db
 from app.routes.auth_routes import auth_bp
 from app.routes.activity_notification_routes import activity_notification_bp
+from app.routes.message_routes import message_bp
 from app.routes.web_session import COOKIE_NAME, WebSession
 
 
@@ -24,6 +25,7 @@ class WebSessionTest(unittest.TestCase):
         db.init_app(app)
         app.register_blueprint(auth_bp, url_prefix="/api/auth")
         app.register_blueprint(activity_notification_bp, url_prefix="/api/activity-notifications")
+        app.register_blueprint(message_bp, url_prefix="/api/messages")
         self.context = app.app_context()
         self.context.push()
         self.addCleanup(self.context.pop)
@@ -128,17 +130,46 @@ class WebSessionTest(unittest.TestCase):
             mark.assert_called_with("native-user", None)
 
     def test_feature_routes_reject_expired_and_revoked_cookies(self):
-        path = "/api/activity-notifications/unread-count"
+        paths = ("/api/activity-notifications/unread-count", "/api/messages/inbox")
         user = SimpleNamespace(username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
             self.assertEqual(self.sign_in().status_code, 200)
             WebSession.query.one().expires_at = int(time.time()) - 1
             db.session.commit()
-            self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
+            for path in paths:
+                self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
 
             self.assertEqual(self.sign_in().status_code, 200)
             cookie = self.client.get_cookie(COOKIE_NAME, domain="secmessage.example")
             self.client.delete(self.path, base_url=self.origin, headers={"Origin": self.origin})
             self.client.set_cookie(COOKIE_NAME, cookie.value, domain="secmessage.example")
-            self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
+            for path in paths:
+                self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
+
+    def test_messaging_inbox_preserves_bearer_and_checks_cookie_write_origin(self):
+        path = "/api/messages/inbox"
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
+                patch("app.routes.message_routes.message_service.peek_messages", return_value=[]) as peek, \
+                patch("app.routes.message_routes.message_service.receive_messages", return_value=[]) as consume:
+            self.assertEqual(self.sign_in().status_code, 200)
+            read = self.client.get(path, base_url=self.origin)
+            self.assertEqual(read.json, {"messages": []})
+            self.assertEqual(read.headers["Cache-Control"], "no-store")
+            peek.assert_called_once_with("mina")
+
+            consume_path = path + "?consume=true"
+            self.assertEqual(self.client.get(consume_path, base_url=self.origin).status_code, 403)
+            consume.assert_not_called()
+            accepted = self.client.get(consume_path, base_url=self.origin, headers={"Origin": self.origin})
+            self.assertEqual(accepted.status_code, 200)
+            consume.assert_called_once_with("mina")
+
+            token = create_access_token(identity="native-user")
+            accepted = self.client.get(
+                consume_path, base_url=self.origin, headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(accepted.status_code, 200)
+            consume.assert_called_with("native-user")
