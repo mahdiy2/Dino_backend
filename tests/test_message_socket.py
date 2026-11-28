@@ -1,7 +1,11 @@
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from tests.fake_redis import FakeRedis
 
@@ -51,9 +55,12 @@ class TestSocketMessageFlow(unittest.TestCase):
         with cls.app.app_context():
             cls.db.drop_all()
             cls.db.create_all()
-            cls.auth_service.register("alice", "pass123", "alice_pub_key")
-            cls.auth_service.register("bob", "pass123", "bob_pub_key")
-            cls.auth_service.register("carol", "pass123", "carol_pub_key")
+            for username in ("alice", "bob", "carol"):
+                private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+                public_key = private_key.public_key().public_bytes(
+                    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+                ).decode("ascii")
+                cls.auth_service.register(username, "pass123", public_key)
             cls.alice_token = cls.auth_service.login("alice", "pass123")["access_token"]
             cls.bob_token = cls.auth_service.login("bob", "pass123")["access_token"]
             cls.carol_token = cls.auth_service.login("carol", "pass123")["access_token"]
@@ -265,7 +272,12 @@ class TestSocketMessageFlow(unittest.TestCase):
         self.assertTrue(message_id)
 
         with self.app.app_context():
+            from app.models.chat_message_model import GroupMessage
             from app.services import public_room_message_expiry_service
+
+            row = GroupMessage.query.filter_by(group_id=group_id, message_id=message_id).one()
+            row.expires_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).replace(tzinfo=None)
+            self.db.session.commit()
 
             expired = public_room_message_expiry_service.expire_public_room_message(
                 group_id=group_id,
