@@ -7,6 +7,7 @@ from flask_jwt_extended import decode_token
 from flask_socketio import emit, join_room
 
 from app.extensions.extensions import socketio
+from app.browser_socket import BROWSER_SOCKET_USERNAME
 from app.extensions import redis_client as redis_module
 from app.services import message_service
 from app.services import activity_notification_service
@@ -953,16 +954,16 @@ def register_socket_events():
 
     @socketio.on("connect")
     def handle_connect(auth):
-        token = _extract_access_token(auth)
-        if not token:
-            return False
+        username = request.environ.get(BROWSER_SOCKET_USERNAME)
+        if not username:
+            token = _extract_access_token(auth)
+            if not token:
+                return False
+            try:
+                username = decode_token(token).get("sub")
+            except Exception:
+                return False
 
-        try:
-            claims = decode_token(token)
-        except Exception:
-            return False
-
-        username = claims.get("sub")
         if not username:
             return False
 

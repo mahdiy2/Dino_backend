@@ -1,10 +1,13 @@
+import json
 import os
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from flask import Flask
+from flask import Flask, request
+from flask_socketio import SocketIO
+from app.browser_socket import BROWSER_SOCKET_USERNAME, install_browser_socket_middleware
 from flask_jwt_extended import JWTManager, create_access_token
 
 from app.db import db
@@ -12,7 +15,7 @@ from app.routes.auth_routes import auth_bp
 from app.routes.activity_notification_routes import activity_notification_bp
 from app.routes.contact_routes import contact_bp
 from app.routes.message_routes import message_bp
-from app.routes.web_session import COOKIE_NAME, WebSession
+from app.routes.web_session import COOKIE_NAME, WebSession, _digest
 
 
 class WebSessionTest(unittest.TestCase):
@@ -188,3 +191,53 @@ class WebSessionTest(unittest.TestCase):
             self.assertEqual(response.json, payload)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             contacts.assert_called_once_with("mina", page=2, limit=20)
+
+    def test_browser_socket_polls_only_with_the_session_that_connected(self):
+        app = self.context.app
+        socket = SocketIO(app, async_mode="threading", cors_allowed_origins=[self.origin])
+        install_browser_socket_middleware(app, socket.server)
+
+        @socket.on("connect")
+        def on_connect(_auth):
+            socket.emit("identity", request.environ[BROWSER_SOCKET_USERNAME], to=request.sid)
+
+        endpoint = "/socket.io/?EIO=4&transport=polling&web_session=1"
+        get_headers = {"Sec-Fetch-Site": "same-origin"}
+        post_headers = {"Origin": self.origin}
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
+            self.assertEqual(self.client.get(endpoint, base_url=self.origin, headers=get_headers).status_code, 401)
+            self.assertEqual(self.sign_in().status_code, 200)
+            rejected = self.client.get(endpoint, base_url=self.origin, headers={"Origin": "https://other.example"})
+            self.assertEqual(rejected.status_code, 403)
+            handshake = self.client.get(endpoint, base_url=self.origin, headers=get_headers)
+            self.assertEqual(handshake.status_code, 200)
+            self.assertEqual(handshake.headers["Cache-Control"], "no-store")
+            sid = json.loads(handshake.get_data(as_text=True)[1:])["sid"]
+            connected = endpoint + "&sid=" + sid
+            self.assertEqual(self.client.post(connected, base_url=self.origin, data="40{}").status_code, 403)
+            self.assertEqual(
+                self.client.post(connected, base_url=self.origin, data="40{}", headers=post_headers).status_code, 200,
+            )
+            received = self.client.get(connected, base_url=self.origin, headers=get_headers)
+            self.assertIn('42["identity","mina"]', received.get_data(as_text=True))
+
+            self.assertEqual(self.sign_in().status_code, 200)
+            # A new session for the same account cannot continue an existing socket.
+            self.assertEqual(self.client.get(connected, base_url=self.origin, headers=get_headers).status_code, 401)
+
+            current_cookie = self.client.get_cookie(COOKIE_NAME, domain="secmessage.example")
+            # Use a fresh socket to test both expiry and explicit revocation.
+            handshake = self.client.get(endpoint, base_url=self.origin, headers=get_headers)
+            sid = json.loads(handshake.get_data(as_text=True)[1:])["sid"]
+            connected = endpoint + "&sid=" + sid
+            row = db.session.get(WebSession, _digest(current_cookie.value))
+            row.expires_at = int(time.time()) - 1
+            db.session.commit()
+            self.assertEqual(self.client.get(connected, base_url=self.origin, headers=get_headers).status_code, 401)
+            row.expires_at = int(time.time()) + 3600
+            db.session.commit()
+            self.assertEqual(self.client.delete(self.path, base_url=self.origin, headers=post_headers).status_code, 200)
+            self.client.set_cookie(COOKIE_NAME, current_cookie.value, domain="secmessage.example")
+            self.assertEqual(self.client.post(connected, base_url=self.origin, headers=post_headers, data="40{}").status_code, 401)

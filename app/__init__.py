@@ -14,6 +14,7 @@ from app.db import db
 from app.performance_indexes import ensure_performance_indexes
 from werkzeug.exceptions import HTTPException
 from app.socket_events import register_socket_events
+from app.browser_socket import install_browser_socket_middleware
 
 from app.routes.main_routes import main_bp
 from app.routes.post_routes import post_bp
@@ -1164,6 +1165,7 @@ def create_app():
         logger=Config.SOCKETIO_LOGGER,
         engineio_logger=Config.SOCKETIO_ENGINEIO_LOGGER,
     )
+    install_browser_socket_middleware(app, socketio.server)
     jwt = JWTManager(app)
     with app.app_context():
         register_socket_events()
