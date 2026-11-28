@@ -15,6 +15,9 @@ from app.routes.auth_routes import auth_bp
 from app.routes.activity_notification_routes import activity_notification_bp
 from app.routes.contact_routes import contact_bp
 from app.routes.message_routes import message_bp
+from app.routes.playlist_routes import playlist_bp
+from app.routes.post_routes import post_bp
+from app.routes.story_routes import story_bp
 from app.routes.web_session import COOKIE_NAME, WebSession, _digest
 
 
@@ -31,6 +34,8 @@ class WebSessionTest(unittest.TestCase):
         app.register_blueprint(activity_notification_bp, url_prefix="/api/activity-notifications")
         app.register_blueprint(message_bp, url_prefix="/api/messages")
         app.register_blueprint(contact_bp, url_prefix="/api/contacts")
+        for blueprint in (playlist_bp, post_bp, story_bp):
+            app.register_blueprint(blueprint, url_prefix="/api")
         self.context = app.app_context()
         self.context.push()
         self.addCleanup(self.context.pop)
@@ -254,6 +259,31 @@ class WebSessionTest(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 403)
             upload.assert_not_called()
+
+    def test_media_routes_use_browser_identity_and_protect_writes(self):
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
+                patch("app.routes.story_routes.get_story_feed", return_value={"user_stories": []}) as stories, \
+                patch("app.routes.playlist_routes.playlist_service.get_tracks_by_username", return_value={}) as playlist, \
+                patch("app.routes.post_routes.create_post_with_media", return_value={"post_id": 1}) as create_post:
+            self.assertEqual(self.sign_in().status_code, 200)
+            self.assertEqual(self.client.get("/api/story/feed", base_url=self.origin).status_code, 200)
+            self.assertEqual(self.client.get("/api/playlists/tracks", base_url=self.origin).status_code, 200)
+            stories.assert_called_once_with(username="mina")
+            self.assertEqual(playlist.call_args.kwargs["username"], "mina")
+
+            for headers in ({}, {"Origin": self.origin, "X-Dino-Expected-Account": "other"}):
+                response = self.client.post("/api/posts", base_url=self.origin, headers=headers, json={"text": "Fixture"})
+                self.assertEqual(response.status_code, 403)
+            create_post.assert_not_called()
+
+            response = self.client.post(
+                "/api/posts", base_url=self.origin,
+                headers={"Origin": self.origin, "X-Dino-Expected-Account": "mina"}, json={"text": "Fixture"},
+            )
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(create_post.call_args.args[0], "mina")
 
     def test_native_attachment_replay_rejects_a_mismatched_account(self):
         token = create_access_token(identity="mina")

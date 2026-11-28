@@ -1,6 +1,5 @@
 from flask import Blueprint, request, jsonify
 from app.services.media_submission_replay import run_media_submission
-from flask_jwt_extended import get_jwt_identity, jwt_required
 from app.routes.web_session import feature_identity, feature_session
 from app.services.post_service import (
     ConcurrentPostUploadError,
@@ -157,9 +156,9 @@ def _extract_post_idempotency_key(data, *, header_value=None):
 
 
 @post_bp.route("/posts", methods=["POST"])
-@jwt_required()
+@feature_session()
 def create_post():
-    username = get_jwt_identity()
+    username = feature_identity()
 
     content_type = (request.content_type or "").lower()
     text = None
@@ -327,9 +326,9 @@ def delete_post(post_id):
 
 
 @post_bp.route("/posts/<int:post_id>", methods=["PUT"])
-@jwt_required()
+@feature_session()
 def edit_post(post_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     content_type = (request.content_type or "").lower()
     text = None
     files = []

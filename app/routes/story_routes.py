@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
+from app.routes.web_session import feature_identity, feature_session
 from app.services.media_submission_replay import run_media_submission
-from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.services import message_service
 from app.services.story_service import (
@@ -51,9 +51,9 @@ def _parse_liked(payload):
 
 
 @story_bp.route("/story/upload", methods=["POST"])
-@jwt_required()
+@feature_session()
 def upload_story_route():
-    username = get_jwt_identity()
+    username = feature_identity()
 
     content_type = (request.content_type or "").lower()
     mention_usernames = []
@@ -84,9 +84,9 @@ def upload_story_route():
 
 
 @story_bp.route("/story/feed", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_feed_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         payload = get_story_feed(username=username)
         return jsonify(payload), 200
@@ -95,9 +95,9 @@ def get_feed_route():
 
 
 @story_bp.route("/story/mentions", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_story_mentions_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     query = request.args.get("q", default="", type=str)
     limit = request.args.get("limit", default=6, type=int)
     try:
@@ -112,9 +112,9 @@ def get_story_mentions_route():
 
 
 @story_bp.route("/story/<int:story_id>", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_story_route(story_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         payload = get_story_bundle(username=username, story_id=story_id)
         return jsonify(payload), 200
@@ -127,9 +127,9 @@ def get_story_route(story_id):
 
 
 @story_bp.route("/story/<int:story_id>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def delete_story_route(story_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     try:
         payload = delete_story(username=username, story_id=story_id)
         return jsonify(payload), 200
@@ -142,9 +142,9 @@ def delete_story_route(story_id):
 
 
 @story_bp.route("/story/view", methods=["POST"])
-@jwt_required()
+@feature_session()
 def view_story_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     payload = request.get_json(silent=True)
 
     try:
@@ -160,9 +160,9 @@ def view_story_route():
 
 
 @story_bp.route("/story/like", methods=["POST"])
-@jwt_required()
+@feature_session()
 def like_story_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     payload = request.get_json(silent=True)
 
     try:
@@ -179,9 +179,9 @@ def like_story_route():
 
 
 @story_bp.route("/story/viewers", methods=["GET"])
-@jwt_required()
+@feature_session()
 def story_viewers_query_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     story_id = request.args.get("story_id", type=int)
     page = request.args.get("page", default=1, type=int)
     limit = request.args.get("limit", default=20, type=int)
@@ -206,9 +206,9 @@ def story_viewers_query_route():
 
 
 @story_bp.route("/story/<int:story_id>/viewers", methods=["GET"])
-@jwt_required()
+@feature_session()
 def story_viewers_param_route(story_id):
-    username = get_jwt_identity()
+    username = feature_identity()
     page = request.args.get("page", default=1, type=int)
     limit = request.args.get("limit", default=20, type=int)
 
@@ -229,9 +229,9 @@ def story_viewers_param_route(story_id):
 
 
 @story_bp.route("/story/reply", methods=["POST"])
-@jwt_required()
+@feature_session()
 def story_reply_route():
-    username = get_jwt_identity()
+    username = feature_identity()
     payload = request.get_json(silent=True)
 
     if not isinstance(payload, dict):

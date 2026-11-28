@@ -1,5 +1,5 @@
 from flask import Blueprint, jsonify, request
-from flask_jwt_extended import get_jwt_identity, jwt_required
+from app.routes.web_session import feature_identity, feature_session
 
 from app.services import playlist_service
 
@@ -8,9 +8,9 @@ playlist_bp = Blueprint("playlists", __name__)
 
 
 @playlist_bp.route("/playlists/tracks", methods=["POST"])
-@jwt_required()
+@feature_session()
 def add_playlist_track():
-    requester = get_jwt_identity()
+    requester = feature_identity()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON body"}), 400
@@ -40,9 +40,9 @@ def add_playlist_track():
 
 
 @playlist_bp.route("/playlists/tracks", methods=["GET"])
-@jwt_required()
+@feature_session()
 def list_playlist_tracks():
-    requester = get_jwt_identity()
+    requester = feature_identity()
     page = request.args.get("page", default=1, type=int)
     limit = request.args.get("limit", default=50, type=int)
 
@@ -59,9 +59,9 @@ def list_playlist_tracks():
 
 
 @playlist_bp.route("/playlists/tracks/exists", methods=["GET"])
-@jwt_required()
+@feature_session()
 def check_playlist_track_exists():
-    requester = get_jwt_identity()
+    requester = feature_identity()
     track_url = request.args.get("track_url", default="", type=str).strip()
     if not track_url:
         return jsonify({"error": "track_url is required"}), 400
@@ -78,9 +78,9 @@ def check_playlist_track_exists():
 
 
 @playlist_bp.route("/playlists/tracks/<int:track_id>", methods=["DELETE"])
-@jwt_required()
+@feature_session()
 def delete_playlist_track(track_id: int):
-    requester = get_jwt_identity()
+    requester = feature_identity()
     try:
         payload = playlist_service.remove_track_by_username(
             username=requester,
