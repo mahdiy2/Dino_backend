@@ -1,6 +1,5 @@
 import base64
 import hashlib
-import os
 import re
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -14,7 +13,7 @@ from app.routes.web_session import (
     feature_identity,
     feature_session,
 )
-from app.services import notification_service
+from app.services import notification_service, web_push_service
 
 notification_bp = Blueprint("notifications", __name__)
 
@@ -68,7 +67,7 @@ def web_push():
             db.session.commit()
         return _push_reply({"registered": False})
 
-    public_key = os.environ.get("WEB_PUSH_VAPID_PUBLIC_KEY")
+    public_key = web_push_service.configured_public_key()
     try:
         _validate_public_key(public_key)
     except ValueError:

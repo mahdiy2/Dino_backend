@@ -93,7 +93,11 @@ class WebSessionTest(unittest.TestCase):
         public_key = encode(ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
             Encoding.X962, PublicFormat.UncompressedPoint,
         ))
-        env = patch.dict(os.environ, {"WEB_PUSH_VAPID_PUBLIC_KEY": public_key})
+        env = patch.dict(os.environ, {
+            "WEB_PUSH_VAPID_PUBLIC_KEY": public_key,
+            "WEB_PUSH_VAPID_PRIVATE_KEY_FILE": "/fixture/vapid.pem",
+            "WEB_PUSH_VAPID_SUBJECT": "mailto:fixture@example.test",
+        })
         env.start()
         self.addCleanup(env.stop)
         return public_key, {
