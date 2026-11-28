@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import time
@@ -5,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from flask import Flask, request
 from flask_socketio import SocketIO
 from app.browser_socket import BROWSER_SOCKET_USERNAME, install_browser_socket_middleware
@@ -15,10 +18,11 @@ from app.routes.auth_routes import auth_bp
 from app.routes.activity_notification_routes import activity_notification_bp
 from app.routes.contact_routes import contact_bp
 from app.routes.message_routes import message_bp
+from app.routes.notification_routes import notification_bp
 from app.routes.playlist_routes import playlist_bp
 from app.routes.post_routes import post_bp
 from app.routes.story_routes import story_bp
-from app.routes.web_session import COOKIE_NAME, WebSession, _digest
+from app.routes.web_session import COOKIE_NAME, WebPushSubscription, WebSession, _digest
 
 
 class WebSessionTest(unittest.TestCase):
@@ -31,6 +35,7 @@ class WebSessionTest(unittest.TestCase):
         JWTManager(app)
         db.init_app(app)
         app.register_blueprint(auth_bp, url_prefix="/api/auth")
+        app.register_blueprint(notification_bp, url_prefix="/api/notifications")
         app.register_blueprint(activity_notification_bp, url_prefix="/api/activity-notifications")
         app.register_blueprint(message_bp, url_prefix="/api/messages")
         app.register_blueprint(contact_bp, url_prefix="/api/contacts")
@@ -80,6 +85,81 @@ class WebSessionTest(unittest.TestCase):
         db.session.commit()
         self.assertIsNone(self.client.get(self.path, base_url=self.origin).json["username"])
 
+
+    def push_fixture(self):
+        def encode(value):
+            return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+        public_key = encode(ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            Encoding.X962, PublicFormat.UncompressedPoint,
+        ))
+        env = patch.dict(os.environ, {"WEB_PUSH_VAPID_PUBLIC_KEY": public_key})
+        env.start()
+        self.addCleanup(env.stop)
+        return public_key, {
+            "endpoint": "https://fcm.googleapis.com/wp/fixture-token",
+            "keys": {"p256dh": public_key, "auth": encode(bytes(16))},
+        }
+
+    def test_web_push_is_bound_to_browser_session_and_removed_on_logout(self):
+        path = "/api/notifications/web-push"
+        push_key, subscription = self.push_fixture()
+        headers = {"Origin": self.origin, "X-Dino-Expected-Account": "mina"}
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
+            self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
+            self.assertEqual(self.sign_in().status_code, 200)
+            config = self.client.get(path, base_url=self.origin)
+            self.assertEqual(config.json, {"account": "mina", "registered": False, "publicKey": push_key})
+            self.assertEqual(config.headers["Cache-Control"], "no-store")
+            for _ in range(2):
+                response = self.client.put(path, base_url=self.origin, headers=headers, json=subscription)
+                self.assertEqual(response.json, {"registered": True})
+            self.assertEqual(WebPushSubscription.query.one().session_digest, WebSession.query.one().digest)
+            self.client.delete(self.path, base_url=self.origin, headers={"Origin": self.origin})
+            self.assertEqual(WebPushSubscription.query.count(), 0)
+            self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
+
+    def test_web_push_rejects_invalid_subscriptions_and_foreign_session_writes(self):
+        path = "/api/notifications/web-push"
+        _, subscription = self.push_fixture()
+        headers = {"Origin": self.origin, "X-Dino-Expected-Account": "mina"}
+        user = SimpleNamespace(username="mina", is_suspended=False)
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
+            self.assertEqual(self.sign_in().status_code, 200)
+            for invalid, status in (
+                ({"Origin": "https://other.example"}, 403),
+                ({"X-Dino-Expected-Account": "other"}, 403),
+                ({"X-Dino-Expected-Account": ""}, 403),
+            ):
+                self.assertEqual(self.client.put(
+                    path, base_url=self.origin, headers={**headers, **invalid}, json=subscription,
+                ).status_code, status)
+            for invalid in (
+                {**subscription, "endpoint": "https://fcm.googleapis.com.other.example/wp/item"},
+                {**subscription, "keys": {**subscription["keys"], "auth": "abc"}},
+            ):
+                self.assertEqual(self.client.put(
+                    path, base_url=self.origin, headers=headers, json=invalid,
+                ).status_code, 400)
+            self.assertEqual(WebPushSubscription.query.count(), 0)
+            self.assertEqual(self.client.put(
+                path, base_url=self.origin, headers=headers, json=subscription,
+            ).status_code, 200)
+            other = self.context.app.test_client()
+            self.assertEqual(other.post(
+                self.path, base_url=self.origin, headers={"Origin": self.origin},
+                json={"username": "mina", "password": "fixture"},
+            ).status_code, 200)
+            self.assertEqual(other.put(
+                path, base_url=self.origin, headers=headers, json=subscription,
+            ).status_code, 409)
+            self.assertEqual(other.delete(path, base_url=self.origin, headers=headers).status_code, 200)
+            self.assertEqual(WebPushSubscription.query.count(), 1)
+            self.assertEqual(self.sign_in().status_code, 200)
+            self.assertEqual(WebPushSubscription.query.count(), 0)
 
     def test_account_keys_require_session_origin_and_password(self):
         path = self.path + "/keys"

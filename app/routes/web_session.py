@@ -24,6 +24,18 @@ class WebSession(db.Model):
     expires_at = db.Column(db.BigInteger, nullable=False, index=True)
 
 
+class WebPushSubscription(db.Model):
+    __tablename__ = "web_push_subscriptions"
+
+    session_digest = db.Column(
+        db.String(64), db.ForeignKey("web_sessions.digest", ondelete="CASCADE"), primary_key=True,
+    )
+    endpoint_digest = db.Column(db.String(64), nullable=False, unique=True)
+    endpoint = db.Column(db.String(2048), nullable=False)
+    p256dh = db.Column(db.String(88), nullable=False)
+    auth = db.Column(db.String(24), nullable=False)
+
+
 def _settings():
     origin = os.environ.get("WEB_SESSION_ORIGIN", "")
     parsed = urlsplit(origin)
@@ -55,7 +67,7 @@ def _reply(payload, status=200):
     return response
 
 
-def browser_identity(require_origin=False):
+def authenticated_browser_session(require_origin=False):
     settings = _settings()
     if settings is None:
         return None, _reply({"error": "Browser sessions are unavailable"}, 503)
@@ -67,8 +79,13 @@ def browser_identity(require_origin=False):
     if session and session.expires_at > int(time.time()):
         user = user_repository.get_by_username(session.username)
         if user and not getattr(user, "is_suspended", False):
-            return user.username, None
+            return session, None
     return None, _reply({"error": "Sign-in required"}, 401)
+
+
+def browser_identity(require_origin=False):
+    session, error = authenticated_browser_session(require_origin=require_origin)
+    return (session.username if session else None), error
 
 
 def feature_session(*, optional=False, writes_on_read=None):
@@ -127,6 +144,7 @@ def handle_web_session():
 
     if request.method == "DELETE":
         if existing:
+            WebPushSubscription.query.filter_by(session_digest=existing.digest).delete()
             db.session.delete(existing)
             db.session.commit()
         response = _reply({"username": None})
@@ -143,8 +161,13 @@ def handle_web_session():
 
     now = int(time.time())
     if existing:
+        WebPushSubscription.query.filter_by(session_digest=existing.digest).delete()
         db.session.delete(existing)
-    db.session.query(WebSession).filter(WebSession.expires_at <= now).delete()
+    expired = db.session.query(WebSession.digest).filter(WebSession.expires_at <= now)
+    WebPushSubscription.query.filter(
+        WebPushSubscription.session_digest.in_(expired.statement)
+    ).delete(synchronize_session=False)
+    WebSession.query.filter(WebSession.expires_at <= now).delete()
     identifier = secrets.token_urlsafe(32)
     db.session.add(WebSession(digest=_digest(identifier), username=user.username, expires_at=now + SESSION_SECONDS))
     db.session.commit()
