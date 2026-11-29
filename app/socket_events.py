@@ -13,7 +13,7 @@ from app.services import message_service
 from app.services import activity_notification_service
 from app.services import async_task_service
 from app.services import group_notification_service
-from app.services import notification_service, web_push_service
+from app.services import notification_service, push_notification_service
 from app.services.group_delivery_guard import GroupDeliveryGuard
 
 logger = logging.getLogger(__name__)
@@ -1261,7 +1261,7 @@ def register_socket_events():
             recipient_payload.pop("sender_encrypted_message", None)
             recipient_payload.pop("sender_encrypted_key", None)
             socketio.emit("new_message", recipient_payload, room=recipient)
-            web_push_service.enqueue_notification(recipient, "private", payload["message_id"], sender=sender)
+            push_notification_service.enqueue_notification(recipient, "private", payload["message_id"], sender=sender)
             logger.debug(
                 "Emitting new_message to %s: type=%s, sample=%s",
                 recipient,

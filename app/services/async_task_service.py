@@ -16,6 +16,7 @@ TASK_TYPE_GROUP_MESSAGE_SIDE_EFFECTS = "group_message_side_effects"
 TASK_TYPE_MODERATION_CLEANUP = "moderation_cleanup"
 TASK_TYPE_MEDIA_POST_PROCESS = "media_post_process"
 TASK_TYPE_WEB_PUSH = "web_push_notification"
+TASK_TYPE_APNS = "apns_notification"
 
 
 _enqueue_client = None
@@ -431,6 +432,12 @@ def _process_task(task: dict):
         from app.services import web_push_service
 
         web_push_service.process_notification_task(payload)
+        return
+
+    if task_type == TASK_TYPE_APNS:
+        from app.services import apns_service
+
+        apns_service.process_notification_task(payload)
         return
 
     _logger().warning(

@@ -5,8 +5,8 @@ import time
 from flask import current_app
 
 from app.db import db
-from app.repositories import block_repository, group_repository, user_repository
 from app.routes.web_session import WebPushSubscription, WebSession
+from app.services.push_notification_service import can_deliver
 
 _MAX_AGE_SECONDS = 300
 
@@ -38,27 +38,11 @@ def enqueue_notification(account, kind, event_id, *, sender=None, group_id=None)
     )
 
 
-def _can_deliver(notification):
-    account = notification["account"]
-    recipient = user_repository.get_by_username(account)
-    if recipient is None or recipient.is_suspended:
-        return False
-    if notification["kind"] == "group":
-        return account in group_repository.get_group_member_usernames(notification["groupId"])
-    if notification["kind"] == "private":
-        sender = user_repository.get_by_username(notification["sender"])
-        return (
-            sender is not None and not sender.is_suspended
-            and not block_repository.has_block_relation(sender.id, recipient.id)
-        )
-    return notification["kind"] == "activity"
-
-
 def process_notification_task(payload):
     config = _sender_config()
     remaining = min(_MAX_AGE_SECONDS, payload["expires_at"] - int(time.time()))
     notification = payload["notification"]
-    if config is None or remaining <= 0 or not _can_deliver(notification):
+    if config is None or remaining <= 0 or not can_deliver(notification):
         return
 
     subscriptions = (

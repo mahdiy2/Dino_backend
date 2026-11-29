@@ -141,10 +141,10 @@ def mark_notifications_read(username, notification_ids=None):
 
 
 def _emit_activity_notification(recipient_username, payload):
-    from app.services import web_push_service
+    from app.services import push_notification_service
 
     socketio.emit("activity_notification", payload, room=recipient_username)
-    web_push_service.enqueue_notification(recipient_username, "activity", payload["id"])
+    push_notification_service.enqueue_notification(recipient_username, "activity", payload["id"])
 
 
 def _safe_int(value, default=0):

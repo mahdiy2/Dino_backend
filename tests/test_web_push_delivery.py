@@ -16,7 +16,7 @@ from requests import Response
 
 from app.db import db
 from app.routes.web_session import WebPushSubscription, WebSession
-from app.services import async_task_service, web_push_service
+from app.services import async_task_service, push_notification_service, web_push_service
 
 
 def base64url(value):
@@ -50,7 +50,7 @@ class WebPushDeliveryTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         users = patch(
-            "app.services.web_push_service.user_repository.get_by_username",
+            "app.services.push_notification_service.user_repository.get_by_username",
             return_value=SimpleNamespace(id=1, is_suspended=False),
         )
         users.start()
@@ -106,7 +106,7 @@ class WebPushDeliveryTest(unittest.TestCase):
         self.subscribe("alice", "active")
         with patch("requests.Session.post") as post:
             web_push_service.process_notification_task({**self.payload, "expires_at": 0})
-            with patch.object(web_push_service.group_repository, "get_group_member_usernames", return_value=[]):
+            with patch.object(push_notification_service.group_repository, "get_group_member_usernames", return_value=[]):
                 web_push_service.process_notification_task({
                     **self.payload, "notification": {**self.notification, "kind": "group", "groupId": 2},
                 })

@@ -1,6 +1,6 @@
 from app.extensions.extensions import socketio
 from app.repositories import group_repository, message_repository
-from app.services import web_push_service
+from app.services import push_notification_service
 from app.services.group_delivery_guard import GroupDeliveryGuard
 
 
@@ -60,7 +60,7 @@ def dispatch_group_message_side_effects(
         payload=message_payload,
     )
     for member_username in deliverable_recipients:
-        web_push_service.enqueue_notification(
+        push_notification_service.enqueue_notification(
             member_username, "group", message_payload.get("message_id"), group_id=group_id,
         )
     return pushed

@@ -1,9 +1,11 @@
 import base64
 import hashlib
 import re
+from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Blueprint, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy.exc import IntegrityError
 
 from app.db import db
@@ -13,7 +15,8 @@ from app.routes.web_session import (
     feature_identity,
     feature_session,
 )
-from app.services import notification_service, web_push_service
+from app.repositories import user_repository
+from app.services import apns_service, notification_service, web_push_service
 
 notification_bp = Blueprint("notifications", __name__)
 
@@ -103,3 +106,26 @@ def web_push():
         db.session.rollback()
         return _push_reply({"error": "Push registration changed, retry with a new subscription"}, 409)
     return _push_reply({"registered": True})
+
+
+@notification_bp.route("/apns/<uuid:installation_id>", methods=["PUT", "DELETE"])
+@jwt_required()
+def manage_apns(installation_id: UUID):
+    account = get_jwt_identity()
+    if request.method == "DELETE":
+        apns_service.revoke(str(installation_id), account)
+        return "", 204
+
+    user = user_repository.get_by_username(account)
+    if user is None or user.is_suspended:
+        return _push_reply({"error": "Sign-in required"}, 401)
+    data = request.get_json(silent=True)
+    token = data.get("deviceToken") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not 2 <= len(token) <= 512 or len(token) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", token):
+        return _push_reply({"error": "Invalid APNs device token"}, 400)
+    try:
+        apns_service.register(str(installation_id), account, token.lower())
+    except IntegrityError:
+        db.session.rollback()
+        return _push_reply({"error": "Registration changed, retry"}, 409)
+    return "", 204
