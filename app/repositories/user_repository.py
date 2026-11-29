@@ -20,6 +20,19 @@ def update_public_key(username: str, public_key: str) -> bool:
     return True
 
 
+def replace_public_key(username: str, expected_key: str | None, public_key: str) -> bool:
+    expected_key = expected_key if expected_key is not None else ""
+    changed = User.query.filter_by(
+        username=username, public_key=expected_key, is_suspended=False,
+    ).update({User.public_key: public_key}, synchronize_session=False)
+    db.session.commit()
+    return changed == 1
+
+
+def get_by_username_for_key_check(username: str):
+    return User.query.filter_by(username=username).populate_existing().with_for_update().first()
+
+
 def create_user(
     username,
     password_hash,

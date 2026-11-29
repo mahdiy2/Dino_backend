@@ -658,7 +658,10 @@ def refresh_access_token(username):
         "access_token": create_access_token(identity=username)
     }
 
-def rotate_public_key(username, public_key):
+_UNCONDITIONAL_KEY_REPLACEMENT = object()
+
+
+def rotate_public_key(username, public_key, expected_key=_UNCONDITIONAL_KEY_REPLACEMENT):
     if not _require_non_empty_string(username):
         raise AuthError("Unauthorized", status_code=401)
     if not _require_non_empty_string(public_key):
@@ -674,7 +677,14 @@ def rotate_public_key(username, public_key):
     if getattr(user, "is_suspended", False):
         raise AuthError("Account suspended", status_code=403)
 
-    if user.public_key != normalized_public_key:
+    if expected_key is not _UNCONDITIONAL_KEY_REPLACEMENT:
+        if user.public_key != normalized_public_key and not user_repository.replace_public_key(
+            normalized_username, expected_key, normalized_public_key
+        ):
+            current = user_repository.get_by_username(normalized_username)
+            if not current or current.public_key != normalized_public_key:
+                raise AuthError("The active messaging key has changed", status_code=409)
+    elif user.public_key != normalized_public_key:
         updated = user_repository.update_public_key(
             username=normalized_username,
             public_key=normalized_public_key,
@@ -712,7 +722,7 @@ def get_key_status(username, include_public_key=False):
     public_key = getattr(user, "public_key", None)
     result = {"has_public_key": bool(public_key)}
     if include_public_key:
-        result.update(username=user.username, public_key=public_key)
+        result.update(username=user.username, public_key=public_key or None)
     return result
 
 

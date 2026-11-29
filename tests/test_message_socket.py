@@ -366,6 +366,23 @@ class TestSocketMessageFlow(unittest.TestCase):
             "client-private-123",
         )
 
+    def test_private_send_rejects_a_stale_phone_key(self):
+        now = self._connect(self.alice_token)
+        peer = self._connect(self.bob_token)
+        now.get_received()
+        peer.get_received()
+        self._emit_private_message(now, {
+            "to": "bob",
+            "message": "encrypted-before-switch",
+            "encrypted_key": "encrypted-key",
+            "client_message_id": "stale-phone-send",
+            "sender_public_key": "previous-phone-key",
+        })
+        errors = [event["args"][0] for event in now.get_received() if event["name"] == "message_error"]
+        self.assertEqual(errors[0]["code"], "stale_sender_key")
+        self.assertEqual(errors[0]["client_message_id"], "stale-phone-send")
+        self.assertFalse(any(event["name"] == "new_message" for event in peer.get_received()))
+
     def test_private_send_rejects_missing_client_message_id(self):
         alice = self._connect(self.alice_token)
         bob = self._connect(self.bob_token)
@@ -621,6 +638,21 @@ class TestSocketMessageFlow(unittest.TestCase):
             event for event in alice_events if event["name"] == "group_message_sent"
         ]
         self.assertEqual(len(sent_events), 1)
+
+    def test_group_send_rejects_a_stale_phone_key(self):
+        group_id = self._create_group(name="stale-phone-key")
+        alice = self._connect(self.alice_token)
+        alice.get_received()
+        self._emit_group_message(alice, {
+            "group_id": group_id,
+            "message": "encrypted-before-switch",
+            "encrypted_keys": {"alice": "alice-key", "bob": "bob-key"},
+            "client_message_id": "stale-group-send",
+            "sender_public_key": "previous-phone-key",
+        })
+        errors = [event["args"][0] for event in alice.get_received() if event["name"] == "message_error"]
+        self.assertEqual(errors[0]["code"], "stale_sender_key")
+        self.assertEqual(errors[0]["client_message_id"], "stale-group-send")
 
     def test_group_message_sent_ack_echoes_client_message_id(self):
         group_id = self._create_group(name="group-correlation")

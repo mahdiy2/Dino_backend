@@ -9,6 +9,7 @@ from app.socket_events import emit_group_event_to_members
 
 
 auth_bp = Blueprint("auth", __name__)
+_UNCONDITIONAL = object()
 
 
 def _auth_error_response(error: Exception, fallback_status_code: int = 400):
@@ -125,6 +126,24 @@ def rotate_public_key():
     return _rotate_account_key(username, data.get("public_key"))
 
 
+@auth_bp.route("/keys/replace", methods=["POST"])
+@jwt_required()
+def replace_public_key():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "expected_public_key" not in data:
+        return jsonify({"error": "Expected public key is required"}), 400
+    expected = data["expected_public_key"]
+    if expected is not None and (not isinstance(expected, str) or not expected):
+        return jsonify({"error": "Invalid expected public key"}), 400
+    username = get_jwt_identity()
+    if expected is not None:
+        try:
+            auth_service.authenticate_user_credentials(username, data.get("password"))
+        except ValueError as e:
+            return _auth_error_response(e, fallback_status_code=401)
+    return _rotate_account_key(username, data.get("public_key"), expected)
+
+
 @auth_bp.route("/web-session/keys", methods=["GET", "POST"])
 def browser_account_keys():
     username, error = browser_identity(require_origin=request.method == "POST")
@@ -146,11 +165,12 @@ def browser_account_keys():
     return _rotate_account_key(username, data.get("public_key"))
 
 
-def _rotate_account_key(username, public_key):
+def _rotate_account_key(username, public_key, expected_key=_UNCONDITIONAL):
     try:
         result = auth_service.rotate_public_key(
             username=username,
             public_key=public_key,
+            **({"expected_key": expected_key} if expected_key is not _UNCONDITIONAL else {}),
         )
     except ValueError as e:
         return _auth_error_response(e)
@@ -162,6 +182,8 @@ def _rotate_account_key(username, public_key):
 
     for recipient in result["notify_usernames"]:
         socketio.emit("user_public_key_updated", event_payload, room=recipient)
+
+    socketio.emit("account_public_key_updated", {"username": result["username"]}, room=username)
 
     for group_id in result["group_ids"]:
         emit_group_event_to_members(

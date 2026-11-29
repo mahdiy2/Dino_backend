@@ -1,12 +1,12 @@
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from flask import Request
 
 from app.db import db
 from app.models.app_update_model import AppUpdateConfig
 
-ALLOWED_PLATFORMS = {"android"}
+ALLOWED_PLATFORMS = {"android", "ios"}
 DEFAULT_DOWNLOAD_URL = "/download/app"
 
 DEFAULT_FORCE_TITLE = "Update required"
@@ -63,11 +63,26 @@ def get_or_create_config(platform: str = "android") -> AppUpdateConfig:
 
     config = AppUpdateConfig(
         platform=normalized_platform,
-        download_url=DEFAULT_DOWNLOAD_URL,
+        download_url=DEFAULT_DOWNLOAD_URL if normalized_platform == "android" else None,
     )
     db.session.add(config)
     db.session.commit()
     return config
+
+
+def _download_url(config: AppUpdateConfig) -> str | None:
+    url = (config.download_url or "").strip()
+    return url or (DEFAULT_DOWNLOAD_URL if config.platform == "android" else None)
+
+
+def _is_ios_distribution_url(url: str | None) -> bool:
+    if not url or any(character.isspace() for character in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+    except ValueError:
+        return False
 
 
 def serialize_settings(config: AppUpdateConfig) -> dict:
@@ -81,7 +96,7 @@ def serialize_settings(config: AppUpdateConfig) -> dict:
         "force_message": config.force_message,
         "optional_title": config.optional_title,
         "optional_message": config.optional_message,
-        "download_url": (config.download_url or "").strip() or DEFAULT_DOWNLOAD_URL,
+        "download_url": _download_url(config),
         "created_at": config.created_at.isoformat() if config.created_at else None,
         "updated_at": config.updated_at.isoformat() if config.updated_at else None,
     }
@@ -94,26 +109,29 @@ def update_settings(payload: dict) -> dict:
     platform = _normalize_platform(payload.get("platform") or "android")
     config = get_or_create_config(platform)
 
-    if "force_update_below" in payload:
-        config.force_update_below = _parse_optional_threshold(
-            payload.get("force_update_below"),
-            field_name="force_update_below",
-        )
-
-    if "optional_update_below" in payload:
-        config.optional_update_below = _parse_optional_threshold(
-            payload.get("optional_update_below"),
-            field_name="optional_update_below",
-        )
-
-    if "latest_version" in payload:
-        config.latest_version = _parse_optional_threshold(
-            payload.get("latest_version"),
-            field_name="latest_version",
-        )
-
+    thresholds = {
+        field: _parse_optional_threshold(payload[field], field_name=field)
+        for field in ("force_update_below", "optional_update_below", "latest_version")
+        if field in payload
+    }
+    download_url = _download_url(config)
     if "download_url" in payload:
-        config.download_url = (payload.get("download_url") or "").strip() or DEFAULT_DOWNLOAD_URL
+        value = payload["download_url"]
+        if value is not None and not isinstance(value, str):
+            raise ValueError("download_url must be a string")
+        download_url = (value or "").strip() or None
+        if platform == "android" and download_url is None:
+            download_url = DEFAULT_DOWNLOAD_URL
+
+    force_threshold = thresholds.get("force_update_below", config.force_update_below)
+    optional_threshold = thresholds.get("optional_update_below", config.optional_update_below)
+    if platform == "ios" and (download_url or force_threshold or optional_threshold):
+        if not _is_ios_distribution_url(download_url):
+            raise ValueError("iOS update settings require an HTTPS distribution URL")
+
+    for field, value in thresholds.items():
+        setattr(config, field, value)
+    config.download_url = download_url
 
     if "force_title" in payload:
         config.force_title = (payload.get("force_title") or "").strip() or None
@@ -137,12 +155,14 @@ def evaluate_version(version: str, platform: str = "android") -> dict:
 
     config = get_or_create_config(normalized_platform)
 
+    download_url = _download_url(config)
+    updates_enabled = normalized_platform == "android" or _is_ios_distribution_url(download_url)
     force_threshold = None
-    if config.force_update_below:
+    if updates_enabled and config.force_update_below:
         _, force_threshold = normalize_version(config.force_update_below)
 
     optional_threshold = None
-    if config.optional_update_below:
+    if updates_enabled and config.optional_update_below:
         _, optional_threshold = normalize_version(config.optional_update_below)
 
     # Logic requested by product:
@@ -157,7 +177,7 @@ def evaluate_version(version: str, platform: str = "android") -> dict:
             "message": config.force_message or DEFAULT_FORCE_MESSAGE,
             "normalized_version": normalized_version,
             "latest_version": config.latest_version,
-            "download_url": (config.download_url or "").strip() or DEFAULT_DOWNLOAD_URL,
+            "download_url": download_url,
         }
 
     if optional_threshold is not None and client_tuple <= optional_threshold:
@@ -168,7 +188,7 @@ def evaluate_version(version: str, platform: str = "android") -> dict:
             "message": config.optional_message or DEFAULT_OPTIONAL_MESSAGE,
             "normalized_version": normalized_version,
             "latest_version": config.latest_version,
-            "download_url": (config.download_url or "").strip() or DEFAULT_DOWNLOAD_URL,
+            "download_url": download_url,
         }
 
     return {
@@ -178,7 +198,7 @@ def evaluate_version(version: str, platform: str = "android") -> dict:
         "message": None,
         "normalized_version": normalized_version,
         "latest_version": config.latest_version,
-        "download_url": (config.download_url or "").strip() or DEFAULT_DOWNLOAD_URL,
+        "download_url": download_url if updates_enabled else None,
     }
 
 

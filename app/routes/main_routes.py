@@ -12,7 +12,7 @@ from flask import (
     request,
 )
 from minio.error import S3Error
-from werkzeug.http import http_date, parse_date
+from werkzeug.http import http_date, parse_date, parse_range_header, unquote_etag
 
 from app.extensions.minio_client import get_minio_client
 from app.services import app_update_service
@@ -58,11 +58,13 @@ def check_app_version():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    download_url = app_update_service.resolve_download_url(
-        download_url=evaluation.get("download_url"),
-        request=request,
-        public_base_url=current_app.config.get("APP_PUBLIC_BASE_URL"),
-    )
+    download_url = evaluation.get("download_url")
+    if download_url is not None:
+        download_url = app_update_service.resolve_download_url(
+            download_url=download_url,
+            request=request,
+            public_base_url=current_app.config.get("APP_PUBLIC_BASE_URL"),
+        )
 
     payload = {
         "action": evaluation["action"],
@@ -211,10 +213,38 @@ def get_media(object_name: str):
     if request.method == "HEAD":
         return Response(status=200, headers=headers)
 
+    status = 200
+    object_options = {}
+    size = getattr(stat, "size", None)
+    range_header = request.headers.get("Range")
+    if range_header and size is not None:
+        if_range = request.if_range
+        etag, weak_etag = unquote_etag(headers.get("ETag"))
+        if_range_header = request.headers.get("If-Range")
+        use_range = not if_range_header or (
+            if_range.etag is not None and not if_range_header.startswith("W/")
+            and not weak_etag and if_range.etag == etag
+        ) or (
+            if_range.date is not None
+            and headers.get("Last-Modified") == http_date(if_range.date)
+        )
+        if use_range:
+            parsed_range = parse_range_header(range_header)
+            byte_range = parsed_range.range_for_length(size) if parsed_range else None
+            if byte_range is None:
+                return Response(status=416, headers={"Accept-Ranges": "bytes", "Content-Range": f"bytes */{size}"})
+            start, stop = byte_range
+            length = stop - start
+            object_options = {"offset": start, "length": length}
+            headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
+            headers["Content-Length"] = str(length)
+            status = 206
+
     try:
         minio_response = minio.get_object(
             bucket_name=bucket,
             object_name=normalized_object_name,
+            **object_options,
         )
     except S3Error as e:
         if _is_media_not_found(e):
@@ -238,7 +268,7 @@ def get_media(object_name: str):
 
     return Response(
         stream_with_context(_stream()),
-        status=200,
+        status=status,
         headers=headers,
         direct_passthrough=True,
     )

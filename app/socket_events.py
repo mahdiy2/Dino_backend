@@ -1230,6 +1230,18 @@ def register_socket_events():
             emit("message_error", {"error": "Invalid attachment payload"})
             return
 
+        if "sender_public_key" in data:
+            from app.repositories import user_repository
+
+            account = user_repository.get_by_username_for_key_check(sender)
+            if not account or not account.public_key or data["sender_public_key"] != account.public_key:
+                emit("message_error", {
+                    "error": "Encrypted messaging moved to another phone",
+                    "code": "stale_sender_key",
+                    "client_message_id": client_message_id,
+                })
+                return
+
         try:
             payload, created = message_service.send_message_with_status(
                 sender,
@@ -1945,6 +1957,12 @@ def register_socket_events():
                 emit_group_message_error("Group not found", "missing_group_id")
                 return
             is_public_room = bool(group.is_public_room)
+
+            if not is_public_room and "sender_public_key" in data:
+                active_sender = user_repository.get_by_username_for_key_check(sender)
+                if not active_sender or not active_sender.public_key or data["sender_public_key"] != active_sender.public_key:
+                    emit_group_message_error("Encrypted messaging moved to another phone", "stale_sender_key")
+                    return
 
             if not user or not group_repository.is_member(normalized_group_id, user.id):
                 emit_group_message_error(

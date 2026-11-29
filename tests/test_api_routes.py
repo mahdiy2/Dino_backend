@@ -3,7 +3,10 @@ import io
 import shutil
 import tempfile
 import unittest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.fake_redis import FakeRedis
@@ -37,6 +40,9 @@ class TestApiRoutes(unittest.TestCase):
         import app.socket_events as socket_events
 
         cls.app = create_app()
+        static_directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(static_directory.cleanup)
+        cls.app.static_folder = static_directory.name
         cls.client = cls.app.test_client()
         cls.db = db
         cls.auth_service = auth_service
@@ -1196,6 +1202,47 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(ok_body["action"], "none")
         self.assertFalse(ok_body["is_blocking"])
 
+    def test_ios_version_policy_requires_explicit_url_and_is_separate(self):
+        self._register("admin")
+        self._make_admin("admin")
+        headers = self._auth_header("admin")
+        settings_path = "/admin/api/app-update/settings"
+        check_path = "/api/app/version-check"
+        ios_build = {"platform": "ios", "version": "1.0"}
+
+        empty_policy = self.client.post(check_path, json=ios_build).get_json()
+        self.assertEqual(empty_policy["action"], "none")
+        self.assertIsNone(empty_policy["download_url"])
+
+        for url in (None, "/download/app", "http://example.org/install"):
+            invalid = self.client.patch(settings_path, headers=headers, json={
+                "platform": "ios", "force_update_below": "2.0", "download_url": url,
+            })
+            self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.client.post(check_path, json=ios_build).get_json()["action"], "none")
+
+        url = "https://apps.apple.com/app/id123456789"
+        configured = self.client.patch(settings_path, headers=headers, json={
+            "platform": "ios", "force_update_below": "2.0",
+            "optional_update_below": "3.0", "download_url": url,
+        })
+        self.assertEqual(configured.status_code, 200)
+        for version, action in (("1.0", "force"), ("3.0", "optional"), ("3.1", "none")):
+            policy = self.client.post(check_path, json={**ios_build, "version": version}).get_json()
+            self.assertEqual(policy["action"], action)
+            self.assertEqual(policy["download_url"], url)
+
+        android = self.client.post(check_path, json={"version": "1.0"}).get_json()
+        self.assertEqual(android["action"], "none")
+        self.assertTrue(android["download_url"].endswith("/download/app"))
+
+        cleared = self.client.patch(settings_path, headers=headers, json={
+            "platform": "ios", "force_update_below": None,
+            "optional_update_below": None, "download_url": None,
+        })
+        self.assertEqual(cleared.status_code, 200)
+        self.assertIsNone(self.client.post(check_path, json=ios_build).get_json()["download_url"])
+
     def test_cors_preflight_headers_are_not_added_by_app(self):
         response = self.client.open(
             "/api/contacts",
@@ -1216,11 +1263,12 @@ class TestApiRoutes(unittest.TestCase):
     def test_auth_rotate_public_key_updates_user_key(self):
         self._register("alice")
         headers = self._auth_header("alice")
+        replacement = self._generated_public_key()
 
         response = self.client.post(
             "/api/auth/keys/rotate",
             headers=headers,
-            json={"public_key": "alice_rotated_key"},
+            json={"public_key": replacement},
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["message"], "Public key updated")
@@ -1230,7 +1278,46 @@ class TestApiRoutes(unittest.TestCase):
         with self.app.app_context():
             user = user_repository.get_by_username("alice")
             self.assertIsNotNone(user)
-            self.assertEqual(user.public_key, "alice_rotated_key")
+            self.assertEqual(user.public_key, replacement)
+
+    @staticmethod
+    def _generated_public_key():
+        return rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode().strip()
+
+    def test_phone_key_replacement_checks_password_expected_key_and_retry(self):
+        original = TEST_RSA_PUBLIC_KEY.strip()
+        replacement = self._generated_public_key()
+        self._register("alice", public_key=original)
+        headers = self._auth_header("alice")
+        path = "/api/auth/keys/replace"
+        request_body = {
+            "expected_public_key": original, "public_key": replacement, "password": "pass123",
+        }
+        for body, status in (
+            ({**request_body, "password": "wrong"}, 401),
+            (request_body, 200),
+            (request_body, 200),
+            ({**request_body, "public_key": original}, 409),
+            ({**request_body, "expected_public_key": None, "public_key": original}, 409),
+        ):
+            self.assertEqual(self.client.post(path, headers=headers, json=body).status_code, status)
+        current = self.client.get("/api/auth/keys/status?include_public_key=1", headers=headers)
+        self.assertEqual(current.get_json()["public_key"], replacement)
+
+    def test_phone_key_setup_registers_a_key_when_the_legacy_slot_is_empty(self):
+        self._register("alice")
+        headers = self._auth_header("alice")
+        with self.app.app_context():
+            from app.models.user_model import User
+
+            User.query.filter_by(username="alice").first().public_key = ""
+            self.db.session.commit()
+        response = self.client.post("/api/auth/keys/replace", headers=headers, json={
+            "expected_public_key": None, "public_key": TEST_RSA_PUBLIC_KEY,
+        })
+        self.assertEqual(response.status_code, 200)
 
     def test_create_post_requires_auth(self):
         response = self.client.post("/api/posts", json={"text": "hello"})
@@ -2880,6 +2967,39 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(captured["bucket_name"], self.app.config["MINIO_BUCKET"])
         self.assertEqual(captured["object_name"], "posts/1/sample.jpeg")
         self.assertEqual(captured["get_object_calls"], 0)
+
+    def test_media_route_serves_byte_ranges_from_object_storage(self):
+        payload = b"0123456789"
+
+        class FakeMinio:
+            def stat_object(self, **kwargs):
+                return SimpleNamespace(content_type="video/mp4", size=len(payload), etag="video-version")
+
+            def get_object(self, *, bucket_name, object_name, offset=0, length=0):
+                data = payload[offset:offset + length] if length else payload
+                return SimpleNamespace(stream=lambda _: iter((data,)), close=lambda: None, release_conn=lambda: None)
+
+        path = "/media/messages/alice/sample.mp4"
+        with patch("app.routes.main_routes.get_minio_client", return_value=FakeMinio()):
+            for byte_range, content_range, data in (
+                ("bytes=0-1", "bytes 0-1/10", b"01"),
+                ("bytes=-3", "bytes 7-9/10", b"789"),
+                ("bytes=8-", "bytes 8-9/10", b"89"),
+            ):
+                with self.subTest(byte_range=byte_range):
+                    response = self.client.get(path, headers={"Range": byte_range, "If-Range": '"video-version"'})
+                    self.assertEqual(response.status_code, 206)
+                    self.assertEqual(response.headers["Content-Range"], content_range)
+                    self.assertEqual(response.headers["Content-Length"], str(len(data)))
+                    self.assertEqual(response.data, data)
+
+            stale = self.client.get(path, headers={"Range": "bytes=0-1", "If-Range": '"old-version"'})
+            self.assertEqual(stale.status_code, 200)
+            self.assertEqual(stale.data, payload)
+
+            invalid = self.client.get(path, headers={"Range": "bytes=10-"})
+            self.assertEqual(invalid.status_code, 416)
+            self.assertEqual(invalid.headers["Content-Range"], "bytes */10")
 
     def test_media_route_returns_304_when_etag_matches(self):
         class FakeStat:
