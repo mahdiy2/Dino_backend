@@ -16,6 +16,8 @@ from werkzeug.exceptions import HTTPException
 from app.socket_events import register_socket_events
 from app.browser_socket import install_browser_socket_middleware
 
+from app.routes.policy_routes import policy_bp
+from app.services import policy_service
 from app.routes.main_routes import main_bp
 from app.routes.post_routes import post_bp
 from app.routes.comment_routes import comment_bp
@@ -1167,10 +1169,15 @@ def create_app():
     )
     install_browser_socket_middleware(app, socketio.server)
     jwt = JWTManager(app)
+
+    @jwt.token_in_blocklist_loader
+    def token_is_revoked(_header, claims):
+        return policy_service.token_revoked(claims)
     with app.app_context():
         register_socket_events()
 
     app.register_blueprint(main_bp, url_prefix="/")
+    app.register_blueprint(policy_bp)
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(contact_bp, url_prefix="/api/contacts")
     app.register_blueprint(message_bp, url_prefix="/api/messages")

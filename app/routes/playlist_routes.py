@@ -8,7 +8,7 @@ playlist_bp = Blueprint("playlists", __name__)
 
 
 @playlist_bp.route("/playlists/tracks", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def add_playlist_track():
     requester = feature_identity()
     data = request.get_json(silent=True)

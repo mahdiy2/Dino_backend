@@ -17,7 +17,7 @@ from app.models.profile_model import Profile
 from app.models.media_model import Media
 from app.models.vote_model import Vote
 from app.models.follow_model import Follow
-from app.services import report_service
+from app.services import report_service, safety_report_service
 from app.services import app_update_service
 from app.services import about_us_service
 from app.services import crash_log_service
@@ -413,6 +413,25 @@ def admin_search_posts():
 
 
 # ── Reports ──────────────────────────────────────────────────────────
+
+@admin_bp.get("/api/safety-reports")
+@admin_required
+def admin_list_safety_reports():
+    return safety_report_service.list_for_admin(max(1, request.args.get("page", 1, type=int)))
+
+
+@admin_bp.post("/api/safety-reports/<int:report_id>/handle")
+@admin_required
+def admin_handle_safety_report(report_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid JSON body"), 400
+    try:
+        safety_report_service.handle_report(report_id, data.get("decision"), get_jwt_identity())
+    except safety_report_service.ReportRejected as exc:
+        return jsonify(error=str(exc)), exc.status
+    return jsonify(message="Report handled"), 200
+
 
 @admin_bp.route("/api/reports", methods=["GET"])
 @admin_required

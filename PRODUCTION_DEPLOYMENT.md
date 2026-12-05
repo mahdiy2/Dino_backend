@@ -116,3 +116,12 @@ MODERATION_CLEANUP_INTERVAL_SECONDS=300
 - Exhausted async tasks are moved to `ASYNC_TASK_FAILED_QUEUE_NAME` (dead-letter list).
 - Worker and API startup logs now include queue depth, retry depth, failed depth, and processing failure rate counters.
 - `run_async_worker.py` sets `ASYNC_TASK_SKIP_STARTUP_WORKER_CHECK=true` automatically so the first worker can boot before API strict checks pass.
+
+## Google Play launch
+
+- Set `POLICY_PUBLISHER_NAME` to the publisher shown on Google Play and configure monitored `POLICY_PRIVACY_EMAIL` and `POLICY_CHILD_SAFETY_EMAIL` addresses. Verify the published English and Persian pages at `/privacy`, `/terms`, `/delete-account`, and `/child-safety` on the public HTTPS origin.
+- Confirm the privacy policy against the deployed hosting, storage, notification providers, diagnostics, backups, and actual retention schedule. Use the same inventory to complete Data safety. Enter the public policy and deletion URLs in Play Console.
+- Keep the moderation cleanup scheduler running, or schedule `python run_cleanup_worker.py --once`. It clears shared message excerpts after 30 days and retries media deletions. Monitor cleanup failures and queue growth.
+- Review safety reports in the admin panel. Assign an owner to monitor the queue and child-safety inbox, triage child-safety reports promptly, and follow the applicable reporting process for confirmed cases.
+- Deploy the policy endpoints first. Release clients that can display and record terms acceptance, then set `TERMS_ENFORCEMENT_ENABLED=true` before opening the Play release to users. Older clients can use the updated client to accept terms and resume sharing.
+- Create a disposable reviewer account and complete App access in Play Console. Build and sign against the public HTTPS API, then verify startup, login, publishing, messaging, reporting, blocking, and account deletion on the internal track.

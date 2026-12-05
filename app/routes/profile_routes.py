@@ -52,7 +52,7 @@ def get_my_referral_summary():
 
 
 @profile_bp.route("/profiles/me", methods=["PUT"])
-@feature_session()
+@feature_session(require_terms=True)
 def update_my_profile():
     username = feature_identity()
 

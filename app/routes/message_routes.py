@@ -7,7 +7,7 @@ message_bp = Blueprint("messages", __name__)
 
 
 @message_bp.route("/send", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def send():
     return jsonify({
         "error": "HTTP send is deprecated. Use socket event 'send_message'."
@@ -20,7 +20,7 @@ def media_submission_capabilities():
 
 
 @message_bp.route("/attachments", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def upload_attachment():
     username = feature_identity()
     file = request.files.get("file") or request.files.get("attachment")
@@ -123,7 +123,7 @@ def group_history(group_id):
 
 
 @message_bp.route("/reactions", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def react_to_message():
     username = feature_identity()
     body = request.get_json(silent=True) or {}

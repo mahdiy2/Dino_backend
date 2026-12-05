@@ -4906,6 +4906,111 @@ class TestApiRoutes(unittest.TestCase):
         self.assertTrue(profile_by_text["winner-post"]["was_daily_winner"])
         self.assertIsNotNone(profile_by_text["winner-post"]["daily_winner_at"])
 
+    def test_terms_enforcement_preserves_reading_and_reports(self):
+        self._register("alice")
+        self._register("bob")
+        headers = self._auth_header("alice")
+        path = "/api/policy/terms"
+        with patch.dict(os.environ, {"TERMS_ENFORCEMENT_ENABLED": "true"}):
+            state = self.client.get(path, headers=headers).get_json()
+            self.assertFalse(state["accepted"])
+            rejected = self.client.post("/api/posts", json={"text": "hello"}, headers=headers)
+            self.assertEqual((rejected.status_code, rejected.json["code"]), (403, "terms_required"))
+            self.assertEqual(self.client.get("/api/posts", headers=headers).status_code, 200)
+            self.assertEqual(self.client.post("/api/reports", json={
+                "target_type": "profile", "target_id": "bob", "report_type": "child_safety",
+            }, headers=headers).status_code, 201)
+            self.assertEqual(self.client.post(path, json={"version": "old"}, headers=headers).status_code, 409)
+            for _ in range(2):
+                result = self.client.post(path, json={"version": state["version"]}, headers=headers)
+                self.assertEqual(result.status_code, 200)
+                self.assertTrue(result.json["accepted"])
+            self.assertEqual(self.client.post("/api/posts", json={"text": "hello"}, headers=headers).status_code, 201)
+
+    def test_web_account_deletion_requires_confirmation_and_retries_media(self):
+        import re
+        from app.models.policy_model import AccountMediaDeletion
+        from app.models.profile_model import Profile
+        from app.routes.web_session import WebSession
+        from app.services import profile_service
+
+        self._register("alice")
+        headers = self._auth_header("alice")
+        with self.app.app_context():
+            Profile.query.filter_by(user_id=self._user_id("alice")).one().image_object_name = "test-media"
+            self.db.session.add(WebSession(digest="stored-session", username="alice", expires_at=9999999999))
+            self.db.session.commit()
+
+        path = "/delete-account"
+        for public_path in ("/privacy", "/terms?lang=fa", "/child-safety"):
+            self.assertEqual(self.client.get(public_path).status_code, 200)
+
+        def flow(response):
+            return re.search(rb'name="flow" value="([^"]+)"', response.data).group(1).decode()
+
+        signed_in = self.client.post(path, data={
+            "flow": flow(self.client.get(path)), "username": "alice", "password": "pass123",
+        })
+        self.assertIn(b"I confirm permanent deletion", signed_in.data)
+        self.assertEqual(self.client.get("/api/profiles/me", headers=headers).status_code, 200)
+        csrf = self.app.test_client().post(path, data={"flow": flow(signed_in), "confirm": "yes"})
+        self.assertEqual(csrf.status_code, 400)
+
+        with patch.object(profile_service, "_delete_media_object", side_effect=OSError("storage unavailable")):
+            deleted = self.client.post(path, data={"flow": flow(signed_in), "confirm": "yes"})
+            self.assertIn(b"Your account was deleted", deleted.data)
+
+        self.assertEqual(self.client.get("/api/profiles/me", headers=headers).status_code, 401)
+        with self.app.app_context():
+            self.assertEqual(WebSession.query.count(), 0)
+            self.assertEqual(AccountMediaDeletion.query.one().object_name, "test-media")
+            with patch.object(profile_service, "_delete_media_object") as remove:
+                profile_service.cleanup_account_media_deletions()
+            remove.assert_called_once_with("test-media")
+            self.assertEqual(AccountMediaDeletion.query.count(), 0)
+
+    def test_message_report_visibility_consent_and_expiry(self):
+        from app.models.chat_message_model import PrivateMessage
+        from app.models.report_model import SafetyReport
+        from app.services.safety_report_service import clear_expired_excerpts
+
+        for username in ("alice", "bob", "carol", "moderator"):
+            self._register(username)
+        self._make_admin("moderator")
+        alice, carol, moderator = (self._auth_header(user) for user in ("alice", "carol", "moderator"))
+        with self.app.app_context():
+            self.db.session.add_all(
+                PrivateMessage(message_id=key, sender_username="bob", recipient_username="alice")
+                for key in ("details", "opt-in")
+            )
+            self.db.session.commit()
+
+        payload = {"target_type": "private_message", "target_id": "details", "report_type": "spam"}
+        self.assertEqual(self.client.post("/api/reports", json=payload, headers=carol).status_code, 404)
+        self.assertEqual(self.client.post("/api/reports", json=payload | {"excerpt": "text"}, headers=alice).status_code, 400)
+        self.assertEqual(self.client.post("/api/reports", json=payload, headers=alice).status_code, 201)
+        self.assertEqual(self.client.post("/api/reports", json=payload, headers=alice).status_code, 409)
+        included = self.client.post("/api/reports", json=payload | {
+            "target_id": "opt-in", "include_excerpt": True, "excerpt": "selected message",
+        }, headers=alice)
+        self.assertEqual(included.status_code, 201)
+        self.assertEqual(self.client.get("/admin/api/safety-reports", headers=alice).status_code, 403)
+        queue = self.client.get("/admin/api/safety-reports", headers=moderator)
+        self.assertEqual(queue.headers["Cache-Control"], "no-store")
+        summaries = {row["target_id"]: row["excerpt"] for row in queue.json["reports"]}
+        self.assertEqual(summaries, {"details": None, "opt-in": "selected message"})
+        with self.app.app_context():
+            report = self.db.session.get(SafetyReport, included.json["report_id"])
+            report.excerpt_expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+            clear_expired_excerpts()
+            self.db.session.commit()
+            self.assertIsNone(self.db.session.get(SafetyReport, report.id).excerpt)
+        handled = self.client.post(
+            f"/admin/api/safety-reports/{included.json['report_id']}/handle",
+            json={"decision": "dismiss"}, headers=moderator,
+        )
+        self.assertEqual(handled.status_code, 200)
+
     def test_report_types_include_copyright(self):
         response = self.client.get("/api/report-types")
 

@@ -3620,7 +3620,11 @@ def purge_user_data(username, candidate_usernames=None):
             if isinstance(candidate, str) and candidate:
                 normalized_users.add(candidate)
 
-    contacts = get_contacts(username)
+    try:
+        contacts = get_contacts(username)
+    except Exception:
+        # Database deletion still has to work when Redis is unavailable.
+        contacts = ()
     for contact in contacts:
         contact_text = _decode_redis_text(contact)
         if isinstance(contact_text, str) and contact_text:

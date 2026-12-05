@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="{{ language }}" dir="{{ 'rtl' if language == 'fa' else 'ltr' }}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ 'حذف حساب دینو' if language == 'fa' else 'Delete your Dino account' }}</title>
+<style>body{font:1rem/1.65 system-ui,sans-serif;max-width:36rem;margin:2rem auto;padding:0 1rem}label{display:block;margin-block:1rem}input{display:block}input[type=checkbox]{display:inline}</style>
+<h1>{{ 'حذف حساب دینو' if language == 'fa' else 'Delete your Dino account' }}</h1>
+<a href="{{ url_for('policies.delete_account', lang='en' if language == 'fa' else 'fa') }}">{{ 'English' if language == 'fa' else 'فارسی' }}</a>
+{% if deleted %}
+<p role="status">{{ 'حساب شما حذف شد.' if language == 'fa' else 'Your account was deleted.' }}</p>
+{% elif not flow %}
+<p role="alert">{{ 'این درخواست منقضی شده است.' if language == 'fa' else 'This request expired.' }}</p>
+<a href="{{ url_for('policies.delete_account', lang=language) }}">{{ 'دوباره شروع کنید' if language == 'fa' else 'Start again' }}</a>
+{% else %}
+  {% if error %}
+  <p role="alert">{{ 'درخواست ناموفق بود. اطلاعات را بررسی کنید یا بعداً دوباره امتحان کنید.' if language == 'fa' else 'The request failed. Check your credentials or try again later.' }}</p>
+  {% endif %}
+  <form method="post">
+    <input type="hidden" name="flow" value="{{ flow }}">
+    {% if username %}
+      <p>{{ 'حساب' if language == 'fa' else 'Account' }} <strong>{{ username }}</strong></p>
+      <p>{{ 'حساب و داده‌های مرتبط حذف می‌شوند و این اقدام قابل بازگشت نیست.' if language == 'fa' else 'This permanently deletes the account and associated data. This action cannot be undone.' }}</p>
+      <label><input type="checkbox" name="confirm" value="yes" required> {{ 'حذف را تأیید می‌کنم' if language == 'fa' else 'I confirm permanent deletion' }}</label>
+      <button type="submit">{{ 'حذف حساب' if language == 'fa' else 'Delete account' }}</button>
+    {% else %}
+      <label>{{ 'نام کاربری' if language == 'fa' else 'Username' }} <input name="username" autocomplete="username" required></label>
+      <label>{{ 'گذرواژه' if language == 'fa' else 'Password' }} <input name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">{{ 'ادامه' if language == 'fa' else 'Continue to confirmation' }}</button>
+    {% endif %}
+  </form>
+{% endif %}
+<p><a href="/privacy?lang={{ language }}">{{ 'سیاست حریم خصوصی' if language == 'fa' else 'Privacy policy' }}</a></p>
+</html>

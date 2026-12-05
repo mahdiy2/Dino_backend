@@ -210,6 +210,18 @@ class TestSocketMessageFlow(unittest.TestCase):
             self.db.session.commit()
             return group.id
 
+    def test_messages_require_current_terms_when_enforced(self):
+        client = self.socketio.test_client(self.app, auth={"token": self.alice_token})
+        self.addCleanup(lambda: client.disconnect() if client.is_connected() else None)
+        self.assertTrue(client.is_connected())
+        client.get_received()
+        with patch.dict(os.environ, {"TERMS_ENFORCEMENT_ENABLED": "true"}):
+            for event in ("send_message", "send_group_message"):
+                client.emit(event, {})
+                received = client.get_received()
+                self.assertTrue(any(item["name"] == "message_error" and
+                                    item["args"][0].get("code") == "terms_required" for item in received))
+
     def test_public_room_group_send_allows_plaintext_without_encrypted_keys(self):
         group_id = self._create_public_room()
         alice = self._connect(self.alice_token)

@@ -21,7 +21,7 @@ group_bp = Blueprint("groups", __name__)
 
 
 @group_bp.route("", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def create_group():
     username = feature_identity()
     data = request.get_json(silent=True)
@@ -305,7 +305,7 @@ def delete_group(group_id):
 
 
 @group_bp.route("/<int:group_id>/attachments", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def upload_group_attachment(group_id):
     username = feature_identity()
 

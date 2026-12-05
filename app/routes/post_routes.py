@@ -156,7 +156,7 @@ def _extract_post_idempotency_key(data, *, header_value=None):
 
 
 @post_bp.route("/posts", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def create_post():
     username = feature_identity()
 
@@ -326,7 +326,7 @@ def delete_post(post_id):
 
 
 @post_bp.route("/posts/<int:post_id>", methods=["PUT"])
-@feature_session()
+@feature_session(require_terms=True)
 def edit_post(post_id):
     username = feature_identity()
     content_type = (request.content_type or "").lower()

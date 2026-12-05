@@ -230,10 +230,14 @@ tr:hover{background:#1e293b}
         <option value="violence">Violence</option>
         <option value="spam">Spam</option>
         <option value="false_information">False Information</option>
+        <option value="child_safety">Child safety</option>
         <option value="copyright">Copyright</option>
       </select>
       <button onclick="searchReports()">Apply</button>
     </div>
+    <h3>Profile, comment, story, and chat reports</h3>
+    <div id="safetyReports"></div>
+    <h3>Post reports</h3>
     <div id="reportsTable"></div>
     <div class="pagination" id="reportsPagination"></div>
   </div>
@@ -511,7 +515,7 @@ function switchTab(tab) {
     loadPostOfDayStatus();
     searchPosts();
   }
-  else if (tab === 'reports') searchReports();
+  else if (tab === 'reports') { searchReports(); listSafetyReports(); }
   else if (tab === 'crash') searchCrashLogs();
   else if (tab === 'updates') {
     loadUpdateSettings();
@@ -975,6 +979,51 @@ async function searchReports(page = 1) {
   renderReportsTable(data);
 }
 
+async function listSafetyReports(page = 1) {
+  const response = await api('/api/safety-reports?page=' + page);
+  if (!response.ok) { toast('Failed to load safety reports', 'error'); return; }
+  const data = await response.json();
+  const markup = data.reports.map(report => {
+    const remove = ['comment', 'story'].includes(report.target_type);
+    const controls = report.decision ? esc(report.decision) + ' · moderator #' +
+      esc(String(report.handled_by_admin_id || '')) + ' · ' + esc(report.handled_at || '') : [
+      ['dismiss', 'Dismiss'], ['suspend', 'Suspend user'], ...(remove ? [['remove', 'Remove content']] : [])
+    ].map(([decision, label]) => `<button onclick="handleSafetyReport(${report.id}, '${decision}', ${page})">${label}</button>`).join(' ');
+    return `<tr><td>${esc(report.target_type)} · ${esc(report.target_id)}</td>
+      <td>${esc(report.reporter)} → ${esc(report.target_user)}</td><td>${esc(reportTypeLabel(report.report_type))}
+      ${report.target_summary ? '<p>Reported content</p><blockquote>' + esc(report.target_summary) + '</blockquote>' : ''}
+      <span id="safetyMedia${report.id}"></span>
+      ${report.description ? '<p>' + esc(report.description) + '</p>' : ''}
+      ${report.excerpt ? '<p>Reporter-provided excerpt</p><blockquote>' + esc(report.excerpt) + '</blockquote>' : ''}
+      </td><td>${controls}</td></tr>`;
+  }).join('');
+  document.getElementById('safetyReports').innerHTML =
+    (markup ? '<table><thead><tr><th>Target</th><th>Accounts</th><th>Report</th><th>Review</th></tr></thead><tbody>' + markup + '</tbody></table>' : '<p>No safety reports</p>') +
+    '<div id="safetyReportPages"></div>';
+  for (const report of data.reports) {
+    if (!report.target_media_url) continue;
+    const url = new URL(report.target_media_url, window.location.origin);
+    if (url.origin !== window.location.origin) continue;
+    const link = document.createElement('a');
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Open reported story media';
+    document.getElementById('safetyMedia' + report.id).appendChild(link);
+  }
+  renderPagination('safetyReportPages', page, data.limit, data.total, listSafetyReports);
+}
+
+function handleSafetyReport(id, decision, page) {
+  confirm_action('Apply this moderation decision?', async () => {
+    const response = await api('/api/safety-reports/' + id + '/handle', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({decision}),
+    });
+    if (!response.ok) { toast((await response.json()).error || 'Moderation failed', 'error'); return; }
+    listSafetyReports(page);
+  });
+}
+
 function reportTypeLabel(raw) {
   switch (raw) {
     case 'scam': return 'Scam';
@@ -1037,6 +1086,7 @@ function renderReportsTable(data) {
 
 function handleReport(reportId, decision) {
   const labels = {
+    child_safety: "Child safety",
     dismiss: 'dismiss this report',
     delete_post: 'delete the reported post for one week (soft delete)',
     delete_account: 'delete the reported account for one week (soft delete)',

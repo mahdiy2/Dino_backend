@@ -11,7 +11,7 @@ comment_bp = Blueprint("comments", __name__)
 
 
 @comment_bp.route("/posts/<int:post_id>/comments", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def create_comment(post_id):
     username = feature_identity()
     text = request.json.get("text")

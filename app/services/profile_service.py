@@ -1,4 +1,7 @@
-from app.services.media_submission_replay import finish_mutation
+import json
+import time
+from pathlib import Path
+from app.services.media_submission_replay import MediaSubmissionReceipt, finish_mutation
 import os
 import uuid
 
@@ -10,6 +13,7 @@ from app.extensions.minio_client import get_minio_client
 from app.models.activity_notification_model import ActivityNotification
 from app.models.admin_model import AdminUser
 from app.models.block_model import Block
+from app.models.chat_message_model import GroupMessage, PrivateMessage
 from app.models.comment_model import Comment
 from app.models.crash_log_model import CrashLog
 from app.models.follow_model import Follow
@@ -20,7 +24,11 @@ from app.models.playlist_track_model import PlaylistTrack
 from app.models.post_model import Post
 from app.models.profile_model import Profile
 from app.models.profile_video_model import ProfileVideo
+from app.models.policy_model import AccountMediaDeletion, DeletedAccount, TermsAcceptance
+from app.routes.web_session import WebPushSubscription, WebSession
+from app.services.policy_service import account_digest
 from app.models.report_model import PostReport
+from app.models.story_model import Story, StoryView
 from app.models.user_model import User
 from app.models.vote_model import Vote
 from app.repositories import profile_video_repository, user_repository
@@ -129,9 +137,11 @@ def _delete_media_object(object_name: str | None):
 
     if object_name.startswith("static/"):
         relative_path = object_name[len("static/"):]
-        absolute_path = os.path.join(current_app.static_folder, relative_path)
-        if os.path.isfile(absolute_path):
-            os.remove(absolute_path)
+        static_root = Path(current_app.static_folder).resolve()
+        absolute_path = (static_root / relative_path).resolve()
+        if not absolute_path.is_relative_to(static_root):
+            return
+        absolute_path.unlink(missing_ok=True)
         return
 
     bucket = current_app.config["MINIO_BUCKET"]
@@ -485,7 +495,7 @@ def _expand_comment_descendants(seed_comment_ids: list[int]) -> set[int]:
     return all_ids
 
 
-def _collect_account_media_object_names(user_id: int):
+def _collect_account_media_object_names(user_id: int, username: str):
     object_names = set()
 
     profile = get_by_user_id(user_id)
@@ -506,16 +516,35 @@ def _collect_account_media_object_names(user_id: int):
         if row and row[0]:
             object_names.add(row[0])
 
+    def add_attachment(attachment):
+        name = attachment.get("object_name") if isinstance(attachment, dict) else None
+        prefixes = (f"messages/{username}/", f"static/uploads/messages/{username}/")
+        if isinstance(name, str) and name.startswith(prefixes) and ".." not in name.split("/"):
+            object_names.add(name)
+
+    for model in (PrivateMessage, GroupMessage):
+        rows = db.session.query(model.attachment_json).filter_by(sender_username=username).all()
+        for (attachment_json,) in rows:
+            if attachment_json:
+                try:
+                    add_attachment(json.loads(attachment_json))
+                except ValueError:
+                    continue
+
+    receipts = MediaSubmissionReceipt.query.filter_by(username=username).all()
+    for receipt in receipts:
+        if isinstance(receipt.response_json, dict):
+            add_attachment(receipt.response_json.get("attachment"))
     return sorted(object_names)
 
 
-def delete_account(username: str):
-    user = user_repository.get_by_username(username)
-    if not user:
+def delete_account(username: str, *, expected_created_at=None):
+    user = User.query.filter_by(username=username).with_for_update().first()
+    if not user or (expected_created_at is not None and user.created_at != expected_created_at):
         raise ValueError("User not found")
 
     user_id = int(user.id)
-    media_object_names = _collect_account_media_object_names(user_id)
+    media_object_names = _collect_account_media_object_names(user_id, username)
 
     user_post_ids = [
         int(row[0])
@@ -676,15 +705,50 @@ def delete_account(username: str):
         ).delete(synchronize_session=False)
         AdminUser.query.filter_by(user_id=user_id).delete(synchronize_session=False)
         Profile.query.filter_by(user_id=user_id).delete(synchronize_session=False)
+        from app.services.safety_report_service import delete_account_reports
+        from app.services.story_service import _extract_object_name_from_media_url
+        delete_account_reports(user_id)
+        stories = Story.query.filter_by(user_id=user_id).all()
+        for story in stories:
+            media_name = _extract_object_name_from_media_url(story.media_url)
+            if media_name:
+                media_object_names.append(media_name)
+            StoryView.query.filter_by(story_id=story.id).delete(synchronize_session=False)
+            db.session.delete(story)
+        StoryView.query.filter_by(viewer_id=user_id).delete(synchronize_session=False)
+        sessions = db.session.query(WebSession.digest).filter_by(username=username)
+        WebPushSubscription.query.filter(WebPushSubscription.session_digest.in_(sessions)).delete(synchronize_session=False)
+        WebSession.query.filter_by(username=username).delete(synchronize_session=False)
+        TermsAcceptance.query.filter_by(user_id=user_id).delete(synchronize_session=False)
+        MediaSubmissionReceipt.query.filter_by(username=username).delete(synchronize_session=False)
+        db.session.merge(DeletedAccount(account_digest=account_digest(username), revoked_through=int(time.time())))
+        db.session.add_all(AccountMediaDeletion(object_name=name) for name in set(media_object_names))
         User.query.filter_by(id=user_id).delete(synchronize_session=False)
         db.session.commit()
     except Exception:
         db.session.rollback()
         raise
 
-    for object_name in media_object_names:
+    from app.socket_events import disconnect_account_sockets
+    disconnect_account_sockets(username)
+    try:
+        cleanup_account_media_deletions()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Account media cleanup will resume in the cleanup worker")
+
+
+def cleanup_account_media_deletions(batch_size=100):
+    pending = (
+        AccountMediaDeletion.query.order_by(AccountMediaDeletion.id)
+        .limit(batch_size).with_for_update(skip_locked=True).all()
+    )
+    for item in pending:
         try:
-            _delete_media_object(object_name)
+            _delete_media_object(item.object_name)
         except Exception:
-            # Media cleanup is best-effort and must not block account deletion.
-            continue
+            current_app.logger.warning("Account media deletion will be retried", exc_info=True)
+            # Move the failed item behind other jobs so it cannot starve the queue.
+            db.session.add(AccountMediaDeletion(object_name=item.object_name))
+        db.session.delete(item)
+    db.session.commit()

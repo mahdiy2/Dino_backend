@@ -9,7 +9,7 @@ from flask_socketio import emit, join_room
 from app.extensions.extensions import socketio
 from app.browser_socket import BROWSER_SOCKET_USERNAME
 from app.extensions import redis_client as redis_module
-from app.services import message_service
+from app.services import message_service, policy_service
 from app.services import activity_notification_service
 from app.services import async_task_service
 from app.services import group_notification_service
@@ -208,6 +208,16 @@ def _set_user_offline(username, sid):
             exc,
         )
         return False
+
+
+def disconnect_account_sockets(username):
+    with _presence_state_lock:
+        sids = list(_user_sids.get(username, ()))
+    for sid in sids:
+        try:
+            socketio.server.disconnect(sid, namespace="/")
+        except Exception:
+            logger.exception("Unable to disconnect account socket")
 
 
 def _register_user_sid(username, sid):
@@ -960,14 +970,20 @@ def register_socket_events():
             if not token:
                 return False
             try:
-                username = decode_token(token).get("sub")
+                claims = decode_token(token)
+                if policy_service.token_revoked(claims):
+                    return False
+                username = claims.get("sub")
             except Exception:
                 return False
 
-        if not username:
+        from app.repositories import user_repository
+        account = user_repository.get_by_username(username) if username else None
+        if not account or account.is_suspended:
             return False
 
         session["username"] = username
+        session["account_created_at"] = account.created_at.isoformat()
         join_room(username)
         _register_user_sid(username, request.sid)
         became_online = _set_user_online(username, request.sid)
@@ -1088,6 +1104,9 @@ def register_socket_events():
             emit("message_error", {"error": "Unauthorized"})
             return
 
+        if reject_unavailable_sender(username):
+            return
+
         if not isinstance(data, dict):
             emit("message_error", {"error": "Invalid payload"})
             return
@@ -1190,11 +1209,25 @@ def register_socket_events():
             logger.error("react_to_message error: %s", exc, exc_info=True)
             emit("message_error", {"error": "Failed to apply reaction"})
 
+    def reject_unavailable_sender(sender):
+        from app.repositories import user_repository
+        account = user_repository.get_by_username(sender)
+        if not account or account.is_suspended or account.created_at.isoformat() != session.get("account_created_at"):
+            emit("message_error", {"error": "Account unavailable", "code": "account_unavailable"})
+            return True
+        if policy_service.terms_required(sender):
+            emit("message_error", policy_service.TERMS_REQUIRED)
+            return True
+        return False
+
     @socketio.on("send_message")
     def handle_send_message(data):
         sender = session.get("username")
         if not sender:
             emit("message_error", {"error": "Unauthorized"})
+            return
+
+        if reject_unavailable_sender(sender):
             return
 
         if not isinstance(data, dict):
@@ -1892,6 +1925,9 @@ def register_socket_events():
         sender = session.get("username")
         if not sender:
             emit("message_error", {"error": "Unauthorized"})
+            return
+
+        if reject_unavailable_sender(sender):
             return
 
         if not isinstance(data, dict):

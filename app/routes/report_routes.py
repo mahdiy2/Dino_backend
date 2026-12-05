@@ -1,7 +1,7 @@
 from flask import Blueprint, jsonify, request
 from app.routes.web_session import feature_identity, feature_session
 
-from app.services import report_service
+from app.services import report_service, safety_report_service
 
 
 report_bp = Blueprint("reports", __name__)
@@ -41,3 +41,15 @@ def create_post_report(post_id):
             "report_id": report.id,
         }
     ), 201
+
+
+@report_bp.post("/reports")
+@feature_session()
+def create_safety_report():
+    try:
+        report = safety_report_service.create_report(feature_identity(), request.get_json(silent=True))
+    except safety_report_service.ReportRejected as exc:
+        return jsonify(error=str(exc)), exc.status
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(message="Report submitted", report_id=report.id), 201

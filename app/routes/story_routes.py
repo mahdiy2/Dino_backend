@@ -51,7 +51,7 @@ def _parse_liked(payload):
 
 
 @story_bp.route("/story/upload", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def upload_story_route():
     username = feature_identity()
 
@@ -229,7 +229,7 @@ def story_viewers_param_route(story_id):
 
 
 @story_bp.route("/story/reply", methods=["POST"])
-@feature_session()
+@feature_session(require_terms=True)
 def story_reply_route():
     username = feature_identity()
     payload = request.get_json(silent=True)

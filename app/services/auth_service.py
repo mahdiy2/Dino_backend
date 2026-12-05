@@ -614,7 +614,7 @@ def confirm_registration(registration_id):
     _best_effort_grant_referral_verified_badge(referred_by_user_id)
 
 
-def authenticate_user_credentials(username, password):
+def authenticate_user_credentials(username, password, *, allow_suspended=False):
     if not _require_non_empty_string(username) or not _require_non_empty_string(password):
         raise AuthError("Invalid username or password", status_code=401)
 
@@ -632,7 +632,7 @@ def authenticate_user_credentials(username, password):
         _record_login_failure(username)
         raise AuthError("Invalid username or password", status_code=401)
 
-    if getattr(user, "is_suspended", False):
+    if not allow_suspended and getattr(user, "is_suspended", False):
         raise AuthError("Account suspended", status_code=403)
 
     _clear_login_failures(username)

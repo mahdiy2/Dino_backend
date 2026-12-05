@@ -36,6 +36,7 @@ REPORT_TYPES = (
     REPORT_TYPE_SPAM,
     REPORT_TYPE_FALSE_INFORMATION,
     REPORT_TYPE_COPYRIGHT,
+    "child_safety",
 )
 
 ADMIN_DECISION_DISMISS = "dismiss"
@@ -170,6 +171,8 @@ def create_post_report(
     if not reporter or reporter.is_suspended:
         raise ValueError("User not found")
 
+    from app.services.post_service import get_post
+    get_post(post_id, viewer_username=reporter_username)
     post = get_visible_post(post_id)
     if not post:
         raise ValueError("Post not found")
@@ -645,6 +648,8 @@ def _hard_delete_user(user: User):
         PostReport.reporter_id == user.id
     ).delete(synchronize_session=False)
     AdminUser.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+    from app.services.safety_report_service import delete_account_reports
+    delete_account_reports(user.id)
     db.session.delete(user)
 
 
@@ -712,8 +717,10 @@ def run_scheduled_cleanup_with_metrics(
             reports_deleted += 1
 
         changes = users_deleted + posts_deleted + reports_deleted
-        if changes:
-            db.session.commit()
+        from app.services import profile_service, safety_report_service
+        safety_report_service.clear_expired_excerpts()
+        db.session.commit()
+        profile_service.cleanup_account_media_deletions(batch_size=limit)
         _last_cleanup_at = now
         duration_ms = int((time.perf_counter() - started_at) * 1000)
         logger.info(

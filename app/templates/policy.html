@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="{{ language }}" dir="{{ 'rtl' if language == 'fa' else 'ltr' }}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ publisher }} · {{ page | replace('-', ' ') | title }}</title>
+<style>body{font:1rem/1.65 system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem}nav a{margin-inline-end:1rem}</style>
+<nav aria-label="Dino policies">
+  <a href="/privacy?lang={{ language }}">{{ 'حریم خصوصی' if language == 'fa' else 'Privacy' }}</a>
+  <a href="/terms?lang={{ language }}">{{ 'شرایط استفاده' if language == 'fa' else 'Terms' }}</a>
+  <a href="/delete-account?lang={{ language }}">{{ 'حذف حساب' if language == 'fa' else 'Delete account' }}</a>
+  <a href="/child-safety?lang={{ language }}">{{ 'ایمنی کودک' if language == 'fa' else 'Child safety' }}</a>
+  <a href="?lang={{ 'en' if language == 'fa' else 'fa' }}">{{ 'English' if language == 'fa' else 'فارسی' }}</a>
+</nav>
+<main>
+{% if page == "privacy" %}
+  {% if language == "fa" %}
+  <h1>سیاست حریم خصوصی {{ publisher }}</h1>
+  <p>برای ارائه خدمات، اطلاعات حساب و نمایه، هش گذرواژه، کلیدهای عمومی، شناسه دستگاه، محتوای منتشرشده، پیام‌ها و پیوست‌ها، داده‌های تحویل و تعامل، تنظیمات اعلان، داده‌های تشخیصی و گزارش‌های تخلف پردازش می‌شوند. محتوای عمومی و اطلاعات نمایه ممکن است برای دیگر کاربران قابل مشاهده باشد.</p>
+  <p>ارائه‌دهندگان میزبانی، ذخیره‌سازی و اعلان، داده‌های لازم را برای ارائه خدمات پردازش می‌کنند. انتقال داده در نسخه منتشرشده از طریق HTTPS انجام می‌شود. دسترسی مدیریتی محدود است. پیام‌های رمزگذاری‌شده هنگام گزارش فقط در صورت انتخاب صریح گزارش‌دهنده می‌توانند شامل متن همان پیام باشند.</p>
+  <p>داده‌ها برای ارائه خدمات، رسیدگی به گزارش‌ها و رفع خطا نگهداری می‌شوند. متن گزارش پیام پس از ۳۰ روز حذف می‌شود. درخواست حذف حساب از طریق برنامه یا پیوند بالا ممکن است. حذف فایل‌ها در صورت بروز خطا دوباره انجام می‌شود.</p>
+  {% else %}
+  <h1>{{ publisher }} privacy policy</h1>
+  <p>Dino processes account and profile information, password hashes, public keys, device identifiers, posts and other uploads, messages and attachments, delivery and interaction data, notification settings, diagnostics, and abuse reports. Public content and profile information may be visible to other users.</p>
+  <p>We use this data to operate messaging, feeds, groups and notifications, prevent abuse, moderate content, and resolve faults. Hosting, storage, and notification providers process the data needed to deliver those services. The production app uses HTTPS and limits access to moderation records.</p>
+  <p>If you choose to include selected text with an encrypted message report, that excerpt is sent to authorized moderators and is removed after 30 days. You can delete your account in the app or on the page linked above. We retry deletion of associated media when storage is temporarily unavailable.</p>
+  {% endif %}
+  {% if privacy_email %}<p><a href="mailto:{{ privacy_email }}">{{ privacy_email }}</a></p>{% endif %}
+{% elif page == "terms" %}
+  {% if language == "fa" %}
+  <h1>شرایط استفاده از {{ publisher }}</h1><p>نسخه {{ terms_version }}</p>
+  <p>مسئول امنیت حساب خود باشید. آزار، تهدید، نفرت‌پراکنی، کلاهبرداری، هرزنامه، نقض حقوق دیگران، انتشار اطلاعات خصوصی افراد بدون رضایت و هرگونه سوءاستفاده یا بهره‌کشی از کودکان ممنوع است.</p>
+  <p>می‌توانید محتوا یا کاربران را در برنامه گزارش کنید یا حساب‌ها را مسدود کنید. تیم رسیدگی ممکن است محتوا را پنهان یا حذف و حساب‌ها را محدود یا تعلیق کند.</p>
+  {% else %}
+  <h1>{{ publisher }} terms of use</h1><p>Version {{ terms_version }}</p>
+  <p>Protect your credentials. Harassment, threats, hate, scams, spam, infringement, sharing someone’s private information without consent, and any child abuse or exploitation are prohibited.</p>
+  <p>You can report content or users and block accounts in Dino. Moderators may hide or remove content and suspend accounts. Review and accept the current terms before sharing content.</p>
+  {% endif %}
+{% else %}
+  {% if language == "fa" %}
+  <h1>استانداردهای ایمنی کودک {{ publisher }}</h1>
+  <p>سوءاستفاده و بهره‌کشی جنسی از کودکان، محتوای مرتبط، فریب و جلب اعتماد کودک برای سوءاستفاده، و تهدید یا درخواست محتوای جنسی از کودک ممنوع است. از گزینه گزارش در برنامه استفاده کنید و محتوای مضر را بازنشر نکنید.</p>
+  <p>تیم ایمنی گزارش‌ها را بررسی می‌کند، برای حذف محتوا و محدودکردن حساب‌ها اقدام می‌کند و موارد لازم را به نهاد مربوط گزارش می‌دهد.</p>
+  {% else %}
+  <h1>{{ publisher }} child safety standards</h1>
+  <p>Dino prohibits child sexual abuse and exploitation, child sexual abuse material, grooming, sexual extortion, and sexual solicitation of minors. Use the in-app report action and avoid copying or resharing harmful material.</p>
+  <p>Our safety team reviews these reports, removes prohibited material, restricts accounts, and reports confirmed material to the applicable authority as required.</p>
+  {% endif %}
+  {% if child_safety_email %}<p><a href="mailto:{{ child_safety_email }}">{{ child_safety_email }}</a></p>{% endif %}
+{% endif %}
+</main>
+</html>

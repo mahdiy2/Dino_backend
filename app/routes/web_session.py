@@ -88,11 +88,21 @@ def browser_identity(require_origin=False):
     return (session.username if session else None), error
 
 
-def feature_session(*, optional=False, writes_on_read=None):
+def feature_session(*, optional=False, writes_on_read=None, require_terms=False):
     """Accept an existing browser session on explicitly opted-in feature routes."""
     def decorate(handler):
         @wraps(handler)
         def wrapped(*args, **kwargs):
+            def invoke():
+                if require_terms:
+                    from app.services.policy_service import TERMS_REQUIRED, terms_required
+                    user = user_repository.get_by_username(g.feature_username)
+                    if user and getattr(user, "is_suspended", False):
+                        return _reply({"error": "Account suspended"}, 403)
+                    if terms_required(g.feature_username):
+                        return _reply(TERMS_REQUIRED, 403)
+                return handler(*args, **kwargs)
+
             expected_account = request.headers.get("X-Dino-Expected-Account")
             settings = _settings()
             has_browser_cookie = settings is not None and settings[1] in request.cookies
@@ -101,7 +111,7 @@ def feature_session(*, optional=False, writes_on_read=None):
                 g.feature_username = get_jwt_identity()
                 if expected_account is not None and g.feature_username != expected_account:
                     return _reply({"error": "Signed-in account changed"}, 403)
-                return handler(*args, **kwargs)
+                return invoke()
 
             requires_origin = request.method not in {"GET", "HEAD"} or (
                 writes_on_read is not None and writes_on_read()
@@ -112,7 +122,7 @@ def feature_session(*, optional=False, writes_on_read=None):
             if expected_account is not None and username != expected_account:
                 return _reply({"error": "Signed-in account changed"}, 403)
             g.feature_username = username
-            response = handler(*args, **kwargs)
+            response = invoke()
             response = make_response(response)
             response.headers["Cache-Control"] = "no-store"
             return response
