@@ -1,4 +1,5 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
+from app.db import db
 from app.services.media_submission_replay import run_media_submission
 from app.routes.web_session import feature_identity, feature_session
 
@@ -101,6 +102,14 @@ def update_my_profile():
                 submission=submission,
             )
             return jsonify(profile), 200
+        except profile_service.ProfileMediaStorageUnavailable:
+            if submission is None:
+                db.session.rollback()
+            current_app.logger.exception("Profile media storage is unavailable")
+            return jsonify({
+                "error": "Photo and video uploads are temporarily unavailable. Try again shortly.",
+                "error_code": "profile_media_storage_unavailable",
+            }), 503
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
 

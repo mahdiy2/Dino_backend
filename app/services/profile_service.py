@@ -55,6 +55,17 @@ PROFILE_IMAGE_SHAPE_CATALOG = {
 }
 
 
+class ProfileMediaStorageUnavailable(Exception):
+    pass
+
+
+def _put_profile_media(**upload):
+    try:
+        get_minio_client().put_object(**upload)
+    except Exception as exc:
+        raise ProfileMediaStorageUnavailable from exc
+
+
 def _build_profile_media_url(object_name: str | None):
     if not object_name:
         return None
@@ -303,7 +314,6 @@ def update_profile(
         profile.profile_image_shape = normalized_shape
 
     bucket = current_app.config["MINIO_BUCKET"]
-    minio = None
 
     old_image_object_name = None
     old_video_object_name = None
@@ -344,9 +354,6 @@ def update_profile(
             if image_validation_error is not None:
                 raise ValueError("Could not validate profile image")
 
-        if minio is None:
-            minio = get_minio_client()
-
         extension = _extension_for_mimetype(image_mimetype)
         object_name = f"profiles/{user.id}/images/{submission.storage_id if submission else uuid.uuid4()}.{extension}"
         stream, length = _get_stream_and_length(profile_image)
@@ -361,7 +368,7 @@ def update_profile(
         if length == -1:
             upload_kwargs["part_size"] = 10 * 1024 * 1024
 
-        minio.put_object(**upload_kwargs)
+        _put_profile_media(**upload_kwargs)
 
         old_image_object_name = profile.image_object_name
         profile.image_object_name = object_name
@@ -393,9 +400,6 @@ def update_profile(
             if video_validation_error is not None:
                 raise ValueError("Could not validate profile video")
 
-        if minio is None:
-            minio = get_minio_client()
-
         if mimetype in VIDEO_MIME_TYPES_WITH_RELIABLE_DURATION:
             duration_seconds = _get_mp4_duration_seconds(profile_video)
             if duration_seconds is None:
@@ -420,7 +424,7 @@ def update_profile(
                 f"Maximum allowed size is {_format_size_mb(max_size)}."
             )
 
-        minio.put_object(
+        _put_profile_media(
             bucket_name=bucket,
             object_name=object_name,
             data=stream,

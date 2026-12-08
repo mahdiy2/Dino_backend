@@ -4139,6 +4139,44 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(missing.get_json()["error"], "User not found")
 
+    def test_profile_media_storage_failure_keeps_saved_profile_and_allows_retry(self):
+        self._register("alice")
+        headers = self._auth_header("alice")
+        initial = self.client.get("/api/profiles/me", headers=headers).get_json()
+        upload_headers = {**headers, "Idempotency-Key": "profile-storage-retry"}
+
+        def submit():
+            return self.client.put(
+                "/api/profiles/me",
+                data={
+                    "name": "New profile name",
+                    "profile_image": (io.BytesIO(b"photo"), "avatar.webp", "image/webp"),
+                    "profile_video": (io.BytesIO(b"video"), "avatar.mp4", "video/mp4"),
+                },
+                headers=upload_headers,
+                content_type="multipart/form-data",
+            )
+
+        with (
+            patch("app.services.profile_service.get_minio_client") as storage,
+            patch("app.services.profile_service._get_mp4_duration_seconds", return_value=2.0),
+        ):
+            storage.return_value.put_object.side_effect = [None, ConnectionError("test store is offline")]
+            failure = submit()
+            self.assertEqual(failure.status_code, 503)
+            self.assertEqual(failure.get_json()["error_code"], "profile_media_storage_unavailable")
+            after_failure = self.client.get("/api/profiles/me", headers=headers).get_json()
+            for field in ("name", "profile_image_url", "profile_video_url"):
+                self.assertEqual(after_failure[field], initial[field])
+
+            storage.return_value.put_object.side_effect = None
+            success = submit()
+            self.assertEqual(success.status_code, 200)
+            self.assertEqual(success.headers["X-Dino-Media-Replay"], "1")
+            self.assertEqual(success.get_json()["name"], "New profile name")
+            self.assertTrue(success.get_json()["profile_image_url"])
+            self.assertTrue(success.get_json()["profile_video_url"])
+
     def test_profile_image_replacement_deletes_previous_object(self):
         self._register("alice")
         headers = self._auth_header("alice")
