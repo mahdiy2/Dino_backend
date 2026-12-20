@@ -3845,6 +3845,28 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertGreaterEqual(batched_scores.call_count, 1)
 
+    def test_contact_key_uses_current_sql_conversation_without_redis(self):
+        from app.services import message_service
+        from app.models.user_model import User
+        from app.repositories import message_repository
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        self._register("alice")
+        self._register("bob")
+        headers = self._auth_header("alice")
+        path = "/api/contacts/bob/public-key"
+        with self.app.app_context(), patch.dict(self.app.config, DURABLE_MESSAGING=True), \
+                patch.object(message_repository, "get_contact_timestamp_score", side_effect=AssertionError):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+            message_service.send_message_with_status("bob", "alice", "body", "key", client_message_id="op")
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 200)
+            peer = User.query.filter_by(username="bob").one()
+            peer.created_at = datetime.utcnow() + timedelta(seconds=2)
+            self.db.session.commit()
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+        with patch.object(message_repository, "get_contact_timestamp_score", return_value=1):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+
     def test_public_key_access_allowed_for_existing_conversation(self):
         self._register("alice", public_key="alice_key")
         self._register("charlie", public_key="charlie_key")
@@ -5673,6 +5695,24 @@ class TestApiRoutes(unittest.TestCase):
             self.assertEqual(CrashLog.query.count(), 0)
 
 
+    def test_busy_attachment_admission_preserves_replay_key(self):
+        from app.services import media_submission_replay as replay
+        from unittest.mock import patch
+        self._register("alice")
+        headers = {**self._auth_header("alice"), "Idempotency-Key": "busy-upload"}
+        def send():
+            return self.client.post("/api/messages/attachments", headers=headers,
+                                    data={"file": (io.BytesIO(b"image"), "test.webp", "image/webp")})
+        with patch.dict(self.app.config, DURABLE_MESSAGING=True), \
+                patch("app.services.message_service.upload_message_attachment", return_value={"type": "image"}) as upload:
+            with replay._attachment_slots, replay._attachment_slots:
+                busy = send()
+                self.assertEqual((busy.status_code, busy.headers.get("Retry-After")), (503, "2"))
+                upload.assert_not_called()
+            for _ in range(2):
+                self.assertEqual(send().status_code, 201)
+            upload.assert_called_once()
+
     def test_media_submission_replay_across_upload_routes(self):
         self._register("alice")
         headers = self._auth_header("alice")
@@ -6183,6 +6223,44 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(len(alice_messages), 1)
         self.assertEqual(alice_messages[0]["attachment"]["type"], "story_reply")
         self.assertEqual(alice_messages[0]["from"], "bob")
+
+        path = "/api/story/reply/v2"
+        request = dict(story_id=story_id, reply_text="durable", client_message_id="same-operation")
+        self.assertEqual(self.client.post(path, headers=bob_headers, json=request).status_code, 503)
+        with patch.dict(self.app.config, DURABLE_MESSAGING=True):
+            self.assertEqual(self.client.post(path, headers=bob_headers,
+                json=dict(request, client_message_id=None)).status_code, 400)
+            results = [self.client.post(path, headers=bob_headers, json=request) for _ in range(2)]
+            self.assertEqual([r.status_code for r in results], [200, 200])
+            self.assertEqual(len({r.get_json()["message_id"] for r in results}), 1)
+            for result in results:
+                self.assertEqual(result.get_json()["client_message_id"], request["client_message_id"])
+            self.assertEqual(self.client.post(path, headers=bob_headers,
+                json=dict(request, reply_text="different")).status_code, 400)
+            from app.services import durable_messaging
+            from app.models.follow_model import Follow
+            from app.models.story_model import Story
+            from app.models.chat_message_model import PrivateMessage
+            accept = durable_messaging.accept
+
+            def unfollow_before_accept(*args, **kwargs):
+                Follow.query.delete()
+                return accept(*args, **kwargs)
+
+            with patch.object(durable_messaging, "accept", side_effect=unfollow_before_accept):
+                rejected = self.client.post(path, headers=bob_headers,
+                    json=dict(request, client_message_id="racing-unfollow"))
+                self.assertEqual(rejected.status_code, 403)
+            with self.app.app_context():
+                self.assertEqual(PrivateMessage.query.filter(
+                    PrivateMessage.client_message_id.like("%racing-unfollow")).count(), 0)
+                Story.query.filter_by(id=story_id).update({"expires_at": datetime.utcnow() - timedelta(days=1)})
+                self.db.session.commit()
+            retry = self.client.post(path, headers=bob_headers, json=request)
+            self.assertEqual(retry.get_json(), results[0].get_json())
+            self.assertEqual(self.client.post(path, headers=bob_headers,
+                json=dict(request, client_message_id="expired")).status_code, 404)
+        self.assertEqual(self.client.post(path, headers=bob_headers, json=request).status_code, 503)
 
     def test_story_upload_rejects_video_longer_than_30_seconds(self):
         self._register("alice")

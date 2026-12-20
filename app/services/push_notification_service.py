@@ -1,11 +1,13 @@
 from app.repositories import block_repository, group_repository, user_repository
 
 
-def enqueue_notification(account, kind, event_id, *, sender=None, group_id=None):
+def enqueue_notification(account, kind, event_id, *, sender=None, group_id=None, canonical=False):
     from app.services import apns_service, web_push_service
 
-    web_push_service.enqueue_notification(account, kind, event_id, sender=sender, group_id=group_id)
-    apns_service.enqueue_notification(account, kind, event_id, sender=sender, group_id=group_id)
+    web = web_push_service.enqueue_notification(account, kind, event_id, sender=sender, group_id=group_id, canonical=canonical)
+    apple = apns_service.enqueue_notification(account, kind, event_id, sender=sender, group_id=group_id, canonical=canonical)
+    # None means that provider is disabled. False means a configured enqueue failed.
+    return web is not False and apple is not False
 
 
 def can_deliver(notification):
@@ -22,3 +24,15 @@ def can_deliver(notification):
             and not block_repository.has_block_relation(sender.id, recipient.id)
         )
     return notification["kind"] == "activity"
+
+def registration_cutoff(payload, lifetime):
+    """Only registrations demonstrably issued after this canonical recipient was created."""
+    if not payload.get("canonical"):
+        return 0
+    from datetime import timezone
+    from app.services.message_push import canonical_notification
+    notification = payload["notification"]
+    recipient = user_repository.get_by_username(notification["account"], refresh=True)
+    if canonical_notification(recipient, notification["eventId"]) != notification:
+        return None
+    return int(recipient.created_at.replace(tzinfo=timezone.utc).timestamp()) + lifetime

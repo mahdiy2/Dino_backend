@@ -1,0 +1,1 @@
+{"users": 100, "rate": 20, "group": 5, "mode": "threading", "submitted": 200, "accepted": 200, "canonical": 200, "group_rows": 160, "lost": 0, "missing": 0, "duplicate_events": 0, "ack_p95_ms": 18.58, "delivery_p95_ms": 65.75, "sql": 1800, "sql_seconds": 0.536, "pool_peak": 1, "redis": 1404, "misses": 40, "rss_mb": 126, "cpu_seconds": 1.38}

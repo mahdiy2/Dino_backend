@@ -2,11 +2,13 @@
 
 import hmac
 
+from flask import g
 from werkzeug.wrappers import Request, Response
 
 from app.routes.web_session import _digest, _settings, browser_identity
 
 BROWSER_SOCKET_SESSION = "secmessage.browser_socket_session"
+BROWSER_SOCKET_ACCOUNT = "secmessage.browser_socket_account"
 BROWSER_SOCKET_USERNAME = "secmessage.browser_socket_username"
 
 
@@ -40,7 +42,7 @@ def install_browser_socket_middleware(app, server):
             username, error = browser_identity()
             if error is not None:
                 return None, error.status_code
-        return (digest, username), None
+            return (digest, username, g.messaging_account), None
 
     def middleware(environ, start_response):
         request = Request(environ)
@@ -57,7 +59,10 @@ def install_browser_socket_middleware(app, server):
         identity, error = authenticate(environ, request, expected_digest)
         if error is not None:
             return reject(environ, start_response, error)
-        digest, username = identity
+        digest, username, account = identity
+        if previous.get(BROWSER_SOCKET_ACCOUNT, account) != account:
+            return reject(environ, start_response, 401)
+        environ[BROWSER_SOCKET_ACCOUNT] = account
         environ[BROWSER_SOCKET_SESSION] = digest
         environ[BROWSER_SOCKET_USERNAME] = username
 

@@ -1231,13 +1231,15 @@ def create_app():
                 "Migrated %s legacy plaintext password records to Argon2id hashes.",
                 migrated_passwords,
             )
-        public_room_message_expiry_service.bootstrap_public_room_message_expirations(app)
+        if not app.config["MESSAGING_EXTERNAL_SCHEDULER"]:
+            public_room_message_expiry_service.bootstrap_public_room_message_expirations(app)
 
     if os.getenv("FLASK_RUN_FROM_CLI", "").strip().lower() in {"1", "true"}:
         app.logger.info("Using Flask CLI runtime. For production prefer Gunicorn.")
-    _start_moderation_cleanup_worker(app)
-    _start_daily_winner_worker(app)
-    _start_story_cleanup_worker(app)
+    if not app.config["MESSAGING_EXTERNAL_SCHEDULER"] and os.getenv("MESSAGING_PROCESS") not in {"gateway", "worker"}:
+        _start_moderation_cleanup_worker(app)
+        _start_daily_winner_worker(app)
+        _start_story_cleanup_worker(app)
 
     # error handler
     @app.errorhandler(HTTPException)

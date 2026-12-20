@@ -1,15 +1,19 @@
 from flask import current_app, has_request_context, request, session
 import logging
+import math
+from functools import wraps
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from flask_jwt_extended import decode_token
 from flask_socketio import emit, join_room
 
 from app.extensions.extensions import socketio
-from app.browser_socket import BROWSER_SOCKET_USERNAME
+from app.browser_socket import BROWSER_SOCKET_ACCOUNT, BROWSER_SOCKET_USERNAME
 from app.extensions import redis_client as redis_module
-from app.services import message_service, policy_service
+from app.services import message_service, policy_service, durable_messaging
 from app.services import activity_notification_service
 from app.services import async_task_service
 from app.services import group_notification_service
@@ -22,7 +26,26 @@ _registered = False
 _user_sids = {}
 _sid_group_rooms = {}
 _presence_state_lock = threading.Lock()
+# Presence is advisory. Never queue a disconnect storm ahead of durable writes.
+_presence_broadcast_slots = threading.BoundedSemaphore(2)
 _presence_maintenance_started = False
+_typing_windows = {}
+_sync_lock = threading.Lock()
+_sync_active = set()
+
+
+def _allow_typing(sid, group_id, typing):
+    # Bound SQL work even when a client alternates groups or toggles rapidly.
+    now = time.monotonic()
+    with _presence_state_lock:
+        start, count, previous, last = _typing_windows.get(sid, (now, 0, None, 0))
+        if now - start >= 1:
+            start, count = now, 0
+        if count >= 6 or (previous == (group_id, typing) and now - last < .75):
+            return False
+        _typing_windows[sid] = (start, count + 1, (group_id, typing), now)
+        return True
+
 
 PRESENCE_ONLINE_USERS_KEY = "presence:online_users"
 PRESENCE_RECENTLY_ONLINE_KEY = "presence:recently_online"
@@ -102,6 +125,24 @@ def _resolve_positive_int(value, default_value, minimum):
     return max(minimum, parsed_value)
 
 
+# Validate ownership at removal time. A heartbeat may have renewed the token
+# after SMEMBERS, or a new connection may have appeared since the last batch.
+_PRUNE_CONNECTIONS = """
+for i=3,#KEYS do
+    if redis.call('GET', KEYS[i]) ~= ARGV[1] then
+        redis.call('SREM', KEYS[1], ARGV[i-1])
+    end
+end
+local active = redis.call('SCARD', KEYS[1])
+if active == 0 then
+    redis.call('SREM', KEYS[2], ARGV[1])
+else
+    redis.call('SADD', KEYS[2], ARGV[1])
+end
+return active
+"""
+
+
 def _cleanup_user_connection_tokens(username):
     normalized_username = _normalize_username(username)
     if not normalized_username:
@@ -110,38 +151,32 @@ def _cleanup_user_connection_tokens(username):
     try:
         client = _presence_client()
         connections_key = _presence_connections_key(normalized_username)
-        raw_tokens = client.smembers(connections_key) or set()
-        stale_tokens = []
+        raw_tokens = list(client.smembers(connections_key) or ())
+        if hasattr(client, "eval"):
+            for start in range(0, max(1, len(raw_tokens)), 100):
+                batch = raw_tokens[start:start + 100]
+                keys = [_presence_connection_token_key(_decode_redis_value(raw)) for raw in batch]
+                active = client.eval(_PRUNE_CONNECTIONS, 2 + len(keys), connections_key,
+                                     PRESENCE_ONLINE_USERS_KEY, *keys, normalized_username, *batch)
+            return int(active)
 
-        for raw_token in raw_tokens:
-            token = _decode_redis_value(raw_token).strip()
-            if not token:
-                stale_tokens.append(raw_token)
-                continue
-
-            token_owner = _decode_redis_value(
-                client.get(_presence_connection_token_key(token))
-            ).strip()
-            if token_owner != normalized_username:
-                stale_tokens.append(token)
-
-        if stale_tokens:
-            client.srem(connections_key, *stale_tokens)
-
-        active_connections = int(client.scard(connections_key) or 0)
-        if active_connections > 0:
+        # Compatibility for lightweight Redis adapters without scripting.
+        with client.pipeline(transaction=False) as pipe:
+            for raw in raw_tokens:
+                pipe.get(_presence_connection_token_key(_decode_redis_value(raw)))
+            owners = pipe.execute()
+        stale = [raw for raw, owner in zip(raw_tokens, owners)
+                 if _decode_redis_value(owner) != normalized_username]
+        if stale:
+            client.srem(connections_key, *stale)
+        active = int(client.scard(connections_key) or 0)
+        if active:
             client.sadd(PRESENCE_ONLINE_USERS_KEY, normalized_username)
-            return active_connections
-
-        client.delete(connections_key)
-        client.srem(PRESENCE_ONLINE_USERS_KEY, normalized_username)
-        return 0
+        else:
+            client.srem(PRESENCE_ONLINE_USERS_KEY, normalized_username)
+        return active
     except Exception as exc:
-        logger.warning(
-            "Failed to cleanup presence tokens for username=%s: %s",
-            normalized_username,
-            exc,
-        )
+        logger.warning("presence_cleanup_failed class=%s", type(exc).__name__)
         return 0
 
 
@@ -153,23 +188,17 @@ def _refresh_presence_connection(username, sid, touch_recently_online=True):
 
     try:
         client = _presence_client()
-        client.sadd(_presence_connections_key(normalized_username), connection_token)
-        client.setex(
-            _presence_connection_token_key(connection_token),
-            _presence_connection_ttl_seconds,
-            normalized_username,
-        )
-        client.sadd(PRESENCE_ONLINE_USERS_KEY, normalized_username)
+        with client.pipeline(transaction=True) as pipe:
+            pipe.setex(_presence_connection_token_key(connection_token),
+                       _presence_connection_ttl_seconds, normalized_username)
+            pipe.sadd(_presence_connections_key(normalized_username), connection_token)
+            pipe.sadd(PRESENCE_ONLINE_USERS_KEY, normalized_username)
+            pipe.execute()
         if touch_recently_online:
             _touch_recently_online(normalized_username)
         return True
     except Exception as exc:
-        logger.warning(
-            "Failed to refresh presence token for username=%s sid=%s: %s",
-            normalized_username,
-            sid,
-            exc,
-        )
+        logger.warning("presence_refresh_failed class=%s", type(exc).__name__)
         return False
 
 
@@ -196,24 +225,48 @@ def _set_user_offline(username, sid):
     try:
         client = _presence_client()
         if connection_token:
-            client.srem(_presence_connections_key(normalized_username), connection_token)
-            client.delete(_presence_connection_token_key(connection_token))
+            with client.pipeline(transaction=True) as pipe:
+                pipe.srem(_presence_connections_key(normalized_username), connection_token)
+                pipe.delete(_presence_connection_token_key(connection_token))
+                pipe.execute()
         _touch_recently_online(normalized_username)
         active_after = _cleanup_user_connection_tokens(normalized_username)
         return active_before > 0 and active_after <= 0
     except Exception as exc:
-        logger.warning(
-            "Failed to mark user offline for presence tracking username=%s: %s",
-            normalized_username,
-            exc,
-        )
+        logger.warning("presence_offline_failed class=%s", type(exc).__name__)
         return False
 
 
-def disconnect_account_sockets(username):
+def _account_socket_ids(username):
+    """Include remote sockets only while their expiring owner record agrees."""
+    username = _normalize_username(username)
+    if not username:
+        return set()
     with _presence_state_lock:
-        sids = list(_user_sids.get(username, ()))
-    for sid in sids:
+        sids = set(_user_sids.get(username, ()))
+    try:
+        client = _presence_client()
+        tokens = []
+        with client.pipeline(transaction=False) as pipe:
+            for raw in client.smembers(_presence_connections_key(username)):
+                token = _decode_redis_value(raw)
+                instance, _, sid = token.partition(":")
+                if (not instance or instance == _PROCESS_INSTANCE_ID or not sid
+                        or ":" in sid or sid.strip() != sid):
+                    continue
+                tokens.append(sid)
+                pipe.get(_presence_connection_token_key(token))
+            owners = pipe.execute()
+        for sid, owner in zip(tokens, owners):
+            if _decode_redis_value(owner) == username:
+                sids.add(sid)
+    except Exception:
+        logger.warning("Remote socket ownership lookup unavailable")
+    return sids
+
+
+def disconnect_account_sockets(username):
+    for sid in _account_socket_ids(username):
         try:
             socketio.server.disconnect(sid, namespace="/")
         except Exception:
@@ -286,7 +339,7 @@ def _track_group_room_leave(sid, group_id):
             _sid_group_rooms.pop(sid, None)
 
 
-def _authorized_group_sids(username, group_id):
+def _authorized_group_sids(username, group_id, *, account_room=None):
     normalized_username = _normalize_username(username)
     if not normalized_username:
         return []
@@ -304,10 +357,15 @@ def _authorized_group_sids(username, group_id):
             sid: set(_sid_group_rooms.get(sid, set()))
             for sid in sids
         }
+    required_rooms = {f"group_{normalized_group_id}"}
+    if account_room:
+        required_rooms.add(account_room)
     return [
         sid
         for sid in sids
         if normalized_group_id in sid_group_rooms_snapshot.get(sid, set())
+        # A Redis manager can remove a room without calling our local helper.
+        and required_rooms.issubset(socketio.server.rooms(sid, namespace="/"))
     ]
 
 
@@ -348,8 +406,7 @@ def evict_user_from_group_room(username, group_id, *, reason="membership_removed
 
     normalized_username = username.strip()
     room_name = f"group_{normalized_group_id}"
-    with _presence_state_lock:
-        sids = list(_user_sids.get(normalized_username, set()))
+    sids = _account_socket_ids(normalized_username)
     evicted = 0
     for sid in sids:
         try:
@@ -357,10 +414,7 @@ def evict_user_from_group_room(username, group_id, *, reason="membership_removed
             _track_group_room_leave(sid, normalized_group_id)
             evicted += 1
         except Exception as exc:
-            logger.warning(
-                "Failed to evict sid %s for user %s from room %s: %s",
-                sid, normalized_username, room_name, exc,
-            )
+            logger.warning("room_eviction_failed class=%s", type(exc).__name__)
 
     if notify:
         socketio.emit(
@@ -408,7 +462,7 @@ def get_users_online_status(usernames):
             pipe.sismember(PRESENCE_ONLINE_USERS_KEY, username)
         memberships = pipe.execute()
     except Exception as exc:
-        logger.warning("Failed to batch fetch online presence: %s", exc)
+        logger.warning("presence_batch_failed class=%s", type(exc).__name__)
         return {
             username: is_user_online(username)
             for username in normalized
@@ -427,22 +481,16 @@ def get_online_usernames():
         client = _presence_client()
         usernames = set()
         raw_usernames = list(client.smembers(PRESENCE_ONLINE_USERS_KEY) or set())
-        stale_usernames = []
         for raw_username in raw_usernames:
             username = _decode_redis_value(raw_username).strip()
             if not username:
                 continue
             if _cleanup_user_connection_tokens(username) > 0:
                 usernames.add(username)
-            else:
-                stale_usernames.append(username)
-
-        if stale_usernames:
-            client.srem(PRESENCE_ONLINE_USERS_KEY, *stale_usernames)
 
         return sorted(usernames)
     except Exception as exc:
-        logger.warning("Failed to fetch online usernames from presence store: %s", exc)
+        logger.warning("presence_lookup_failed class=%s", type(exc).__name__)
         return []
 
 
@@ -497,46 +545,47 @@ def get_group_online_users_payload(group_id):
             "online_users": online_users,
         }
     except Exception as exc:
-        logger.warning(
-            "Failed to build group online payload for group_id=%s: %s",
-            group_id,
-            exc,
-        )
+        logger.warning("group_presence_failed class=%s", type(exc).__name__)
         return None
 
 
-def _emit_group_presence_changed(username, online):
-    normalized_username = _normalize_username(username)
-    if not normalized_username:
+def _broadcast_presence(username, online, skip_sid=None):
+    from app.db import db
+    from app.models.group_model import GroupMember
+    from app.models.profile_model import Profile
+    from app.models.user_model import User
+
+    # Called only at the end of connect, heartbeat and disconnect handlers.
+    db.session.remove()
+    if not _presence_broadcast_slots.acquire(blocking=False):
         return
-
     try:
-        from app.repositories import group_repository, user_repository
-
-        user = user_repository.get_by_username(normalized_username)
-        if not user:
-            return
-        user_payload = _build_group_user_payload(normalized_username)
-        if not user_payload:
-            return
-
-        for group in group_repository.get_groups_for_user(user.id):
+        socketio.emit("user_status", {"username": username, "online": online},
+                      skip_sid=skip_sid)
+        try:
+            rows = (
+                db.session.query(GroupMember.group_id, User.id, User.badge,
+                                 Profile.image_object_name, Profile.profile_image_shape)
+                .join(User, User.id == GroupMember.user_id)
+                .outerjoin(Profile, Profile.user_id == User.id)
+                .filter(User.username == username).all()
+            )
+        finally:
+            db.session.remove()
+        for group_id, user_id, badge, image, shape in rows:
             socketio.emit(
                 "group_presence_changed",
-                {
-                    "group_id": int(group.id),
-                    "online": bool(online),
-                    "user": user_payload,
-                },
-                room=f"group_{group.id}",
+                {"group_id": group_id, "online": online, "user": {
+                    "user_id": str(user_id), "username": username, "badge": badge,
+                    "profile_image_url": _build_profile_image_url(image),
+                    "profile_image_shape": shape or "circle",
+                }},
+                room=f"group_{group_id}",
             )
-    except Exception as exc:
-        logger.warning(
-            "Failed to emit group presence update username=%s online=%s: %s",
-            normalized_username,
-            online,
-            exc,
-        )
+    except Exception:
+        logger.warning("Presence broadcast unavailable")
+    finally:
+        _presence_broadcast_slots.release()
 
 
 def _build_group_user_payload(username):
@@ -563,11 +612,7 @@ def _build_group_user_payload(username):
             ),
         }
     except Exception as exc:
-        logger.warning(
-            "Failed to build group user payload for username=%s: %s",
-            normalized_username,
-            exc,
-        )
+        logger.warning("member_presence_failed class=%s", type(exc).__name__)
         return {
             "user_id": "",
             "username": normalized_username,
@@ -647,11 +692,7 @@ def _touch_recently_online(username, seen_at=None):
     try:
         _presence_client().zadd(PRESENCE_RECENTLY_ONLINE_KEY, {normalized_username: score})
     except Exception as exc:
-        logger.warning(
-            "Failed to update recently-online presence for %s: %s",
-            normalized_username,
-            exc,
-        )
+        logger.warning("recent_presence_failed class=%s", type(exc).__name__)
 
 
 def get_recently_online_usernames(window_hours=24):
@@ -665,26 +706,13 @@ def get_recently_online_usernames(window_hours=24):
 
     # Keep users with active sockets in the rolling window even during long sessions.
     online_usernames = get_online_usernames()
-    for username in online_usernames:
-        _touch_recently_online(username, seen_at=now)
-
     cutoff_ts = cutoff.timestamp()
     try:
         client = _presence_client()
-        stale_entries = []
-        for member, score in client.zrange(
-            PRESENCE_RECENTLY_ONLINE_KEY, 0, -1, withscores=True
-        ):
-            member_name = _decode_redis_value(member).strip()
-            member_score = float(score)
-            if member_score < cutoff_ts:
-                if member_name:
-                    stale_entries.append(member_name)
-                continue
-            break
-        if stale_entries:
-            client.zrem(PRESENCE_RECENTLY_ONLINE_KEY, *stale_entries)
-
+        if online_usernames:
+            client.zadd(PRESENCE_RECENTLY_ONLINE_KEY, dict.fromkeys(online_usernames, now.timestamp()))
+        # Remove by score at execution time so concurrent heartbeats survive.
+        client.zremrangebyscore(PRESENCE_RECENTLY_ONLINE_KEY, "-inf", math.nextafter(cutoff_ts, -math.inf))
         active_usernames = []
         for member, score in client.zrevrange(
             PRESENCE_RECENTLY_ONLINE_KEY, 0, -1, withscores=True
@@ -697,7 +725,7 @@ def get_recently_online_usernames(window_hours=24):
             active_usernames.append(member_name)
         return sorted(set(active_usernames))
     except Exception as exc:
-        logger.warning("Failed to fetch recently-online usernames from presence store: %s", exc)
+        logger.warning("recent_presence_lookup_failed class=%s", type(exc).__name__)
         return sorted(online_usernames)
 
 
@@ -711,45 +739,51 @@ def _snapshot_local_connections():
 
 
 def _refresh_local_presence_connections():
-    connection_snapshot = _snapshot_local_connections()
-    touched_usernames = set()
-    for username, sid_list in connection_snapshot:
-        if not sid_list:
-            continue
-        touched_usernames.add(username)
-        for sid in sid_list:
-            _refresh_presence_connection(
-                username=username,
-                sid=sid,
-                touch_recently_online=False,
-            )
-        _cleanup_user_connection_tokens(username)
+    client = _presence_client()
+    snapshot = _snapshot_local_connections()
+    for start in range(0, len(snapshot), _presence_cleanup_batch_size):
+        batch = snapshot[start:start + _presence_cleanup_batch_size]
+        now = datetime.now(timezone.utc).timestamp()
+        with client.pipeline(transaction=True) as pipe:
+            for username, sids in batch:
+                for sid in sids:
+                    token = _presence_connection_token(sid)
+                    pipe.sadd(_presence_connections_key(username), token)
+                    pipe.setex(_presence_connection_token_key(token),
+                               _presence_connection_ttl_seconds, username)
+            pipe.sadd(PRESENCE_ONLINE_USERS_KEY, *(name for name, _ in batch))
+            pipe.zadd(PRESENCE_RECENTLY_ONLINE_KEY, {name: now for name, _ in batch})
+            pipe.execute()
+        # A disconnect can finish between snapshot and EXEC.
+        with _presence_state_lock:
+            gone = [(name, sid) for name, sids in batch for sid in sids
+                    if sid not in _user_sids.get(name, ())]
+        for name, sid in gone:
+            _set_user_offline(name, sid)
 
-    for username in touched_usernames:
-        _touch_recently_online(username)
+
+_presence_scan_cursor = 0
 
 
 def _cleanup_online_presence_sample():
+    global _presence_scan_cursor
     try:
         client = _presence_client()
-        raw_usernames = list(client.smembers(PRESENCE_ONLINE_USERS_KEY) or set())
+        if hasattr(client, "sscan"):
+            _presence_scan_cursor, raw_usernames = client.sscan(
+                PRESENCE_ONLINE_USERS_KEY, cursor=_presence_scan_cursor, count=_presence_cleanup_batch_size)
+        else:
+            raw_usernames = list(client.smembers(PRESENCE_ONLINE_USERS_KEY) or ())[:_presence_cleanup_batch_size]
     except Exception as exc:
-        logger.warning("Failed to load online presence set for cleanup: %s", exc)
+        logger.warning("presence_load_failed class=%s", type(exc).__name__)
         return
 
-    stale_usernames = []
-    for raw_username in raw_usernames[:_presence_cleanup_batch_size]:
+    for raw_username in raw_usernames:
         username = _decode_redis_value(raw_username).strip()
-        if not username:
-            continue
-        if _cleanup_user_connection_tokens(username) <= 0:
-            stale_usernames.append(username)
-
-    if stale_usernames:
-        try:
-            client.srem(PRESENCE_ONLINE_USERS_KEY, *stale_usernames)
-        except Exception as exc:
-            logger.warning("Failed to prune stale usernames from online presence set: %s", exc)
+        if username:
+            # The cleanup transaction owns online-set removal. A second SREM
+            # here could erase a concurrent reconnect or a temporary read failure.
+            _cleanup_user_connection_tokens(username)
 
 
 def _presence_maintenance_loop():
@@ -759,7 +793,7 @@ def _presence_maintenance_loop():
             _refresh_local_presence_connections()
             _cleanup_online_presence_sample()
         except Exception as exc:
-            logger.warning("Presence maintenance loop iteration failed: %s", exc)
+            logger.warning("presence_maintenance_failed class=%s", type(exc).__name__)
             socketio.sleep(1)
 
 
@@ -818,6 +852,8 @@ def register_socket_events():
             return 0
 
         remaining_count = message_service.get_pending_count(username)
+        if reject_retired_socket(username):
+            return 0
         emit("pending_messages", {
             "messages": pending,
             "has_more": remaining_count > len(pending),
@@ -830,12 +866,7 @@ def register_socket_events():
         ]
         if transient_ids:
             message_service.ack_transient_messages(username, transient_ids)
-        logger.info(
-            "Emitting pending_messages to %s: chunk=%d, remaining=%d",
-            username,
-            len(pending),
-            remaining_count,
-        )
+        logger.info("pending_messages count=%d remaining=%d", len(pending), remaining_count)
         return len(pending)
 
     def _emit_pending_group_messages_chunk(username, group_id, group_name=None):
@@ -847,6 +878,8 @@ def register_socket_events():
             return 0
 
         remaining_count = message_service.get_group_pending_count(username, group_id)
+        if reject_retired_socket(username):
+            return 0
         emit("pending_group_messages", {
             "group_id": group_id,
             "group_name": group_name or "Group Chat",
@@ -863,13 +896,7 @@ def register_socket_events():
             message_service.ack_group_transient_messages(
                 username, group_id, transient_ids
             )
-        logger.info(
-            "Emitting pending_group_messages to %s for group %s: chunk=%d, remaining=%d",
-            username,
-            group_id,
-            len(pending_group),
-            remaining_count,
-        )
+        logger.info("pending_group_messages count=%d remaining=%d", len(pending_group), remaining_count)
         return len(pending_group)
 
     def _sync_group_read_state(username, group_id):
@@ -900,10 +927,12 @@ def register_socket_events():
         seen_by_sender = {}
         offline_events_by_sender = {}
 
+        destinations = durable_messaging.sender_rooms([
+            (item.get("message_id"), item.get("from"), group_id) for item in seen_payloads])
         for payload in seen_payloads:
             sender = payload.get("from")
             message_id = payload.get("message_id")
-            if not sender or not message_id or sender == username:
+            if not sender or message_id not in destinations or sender == username:
                 continue
 
             seen_by_sender.setdefault(sender, []).append(message_id)
@@ -918,10 +947,10 @@ def register_socket_events():
             socketio.emit(
                 "group_delivered_messages_status",
                 delivered_payload,
-                room=sender,
+                room=destinations[message_ids[0]],
             )
             if not is_user_online(sender):
-                offline_events_by_sender.setdefault(sender, []).append(
+                offline_events_by_sender.setdefault(destinations[message_ids[0]], []).append(
                     {
                         "event": "group_delivered_messages_status",
                         "payload": delivered_payload,
@@ -936,10 +965,10 @@ def register_socket_events():
             socketio.emit(
                 "group_seen_messages_status",
                 seen_payload,
-                room=sender,
+                room=destinations[message_ids[0]],
             )
             if not is_user_online(sender):
-                offline_events_by_sender.setdefault(sender, []).append(
+                offline_events_by_sender.setdefault(destinations[message_ids[0]], []).append(
                     {
                         "event": "group_seen_messages_status",
                         "payload": seen_payload,
@@ -952,7 +981,11 @@ def register_socket_events():
         return marked
 
     def _emit_pending_delete_events(username):
-        pending_events = message_service.pop_message_deletion_events(username)
+        if reject_retired_socket(username):
+            return
+        pending_events = (message_service.pop_message_deletion_events(username)
+                          if policy_service.may_read_legacy_events(username) else [])
+        pending_events.extend(message_service.pop_message_deletion_events(session["messaging_room"]))
         for event in pending_events:
             if not isinstance(event, dict):
                 continue
@@ -965,15 +998,19 @@ def register_socket_events():
     @socketio.on("connect")
     def handle_connect(auth):
         username = request.environ.get(BROWSER_SOCKET_USERNAME)
+        expected = request.environ.get(BROWSER_SOCKET_ACCOUNT)
+        if username and not expected:
+            return False
         if not username:
             token = _extract_access_token(auth)
             if not token:
                 return False
             try:
                 claims = decode_token(token)
-                if policy_service.token_revoked(claims):
+                if claims.get("type") != "access" or policy_service.token_revoked(claims):
                     return False
                 username = claims.get("sub")
+                expected = claims.get("messaging_account")
             except Exception:
                 return False
 
@@ -982,8 +1019,17 @@ def register_socket_events():
         if not account or account.is_suspended:
             return False
 
+        if expected is not None and policy_service.messaging_account(account) != expected:
+            return False
         session["username"] = username
         session["account_created_at"] = account.created_at.isoformat()
+        session["messaging_account"] = policy_service.messaging_account(account)
+        room = session["messaging_room"] = policy_service.messaging_room(account)
+        user_id = account.id
+        from app.db import db
+        db.session.remove()
+        # Gateways must also receive outstanding dispatches during a flag rollback.
+        join_room(room)
         join_room(username)
         _register_user_sid(username, request.sid)
         became_online = _set_user_online(username, request.sid)
@@ -992,23 +1038,19 @@ def register_socket_events():
         _emit_pending_delete_events(username)
 
         try:
-            from app.repositories import user_repository, group_repository
+            from app.repositories import group_repository, message_repository
 
-            user = user_repository.get_by_username(username)
-            if user:
-                user_groups = group_repository.get_groups_for_user(user.id)
-                for group in user_groups:
-                    group_room_name = f"group_{group.id}"
-                    if not bool(getattr(group, "is_public_room", False)):
-                        join_room(group_room_name)
-                        _track_group_room_join(request.sid, group.id)
-                    _emit_pending_group_messages_chunk(
-                        username=username,
-                        group_id=group.id,
-                        group_name=group.name,
-                    )
+            groups = [(g.id, g.name, bool(g.is_public_room)) for g in group_repository.get_groups_for_user(user_id)]
+            pending = message_repository.pending_group_ids(username)
+            db.session.remove()
+            for group_id, name, public in groups:
+                if not public:
+                    join_room(f"group_{group_id}")
+                    _track_group_room_join(request.sid, group_id)
+                if pending is None or group_id in pending:
+                    _emit_pending_group_messages_chunk(username=username, group_id=group_id, group_name=name)
         except Exception as exc:
-            logger.warning("Failed to emit pending group messages for %s: %s", username, exc)
+            logger.warning("pending_groups_failed class=%s", type(exc).__name__)
 
         try:
             unread_count = activity_notification_service.get_unread_count(username)
@@ -1020,17 +1062,17 @@ def register_socket_events():
                     "unread_count": unread_count,
                     "notifications": data.get("notifications", []),
                 })
-                logger.info(
-                    "Emitting pending_activity_notifications to %s: count=%d",
-                    username, unread_count,
-                )
+                logger.info("pending_activity_notifications count=%d", unread_count)
         except Exception as exc:
-            logger.warning("Failed to emit pending activity notifications for %s: %s", username, exc)
+            logger.warning("pending_activity_failed class=%s", type(exc).__name__)
 
         emit(
             "connected",
             {
                 "username": username,
+                "messaging_version": 2 if durable_messaging.enabled() else 1,
+                "story_reply_v2": durable_messaging.enabled(),
+                "sync_v2": current_app.config.get("MESSAGING_SYNC_V2", False),
                 "presence": {
                     "heartbeat_interval_seconds": _presence_heartbeat_interval_seconds,
                     "timeout_seconds": _presence_connection_ttl_seconds,
@@ -1038,12 +1080,7 @@ def register_socket_events():
             },
         )
         if became_online:
-            socketio.emit(
-                "user_status",
-                {"username": username, "online": True},
-                skip_sid=request.sid,
-            )
-            _emit_group_presence_changed(username, True)
+            _broadcast_presence(username, True, skip_sid=request.sid)
 
     @socketio.on("disconnect")
     def handle_disconnect():
@@ -1051,11 +1088,11 @@ def register_socket_events():
         _unregister_user_sid(username, request.sid)
         with _presence_state_lock:
             _sid_group_rooms.pop(request.sid, None)
+            _typing_windows.pop(request.sid, None)
         if username:
             became_offline = _set_user_offline(username, request.sid)
             if became_offline:
-                socketio.emit("user_status", {"username": username, "online": False})
-                _emit_group_presence_changed(username, False)
+                _broadcast_presence(username, False)
 
     @socketio.on("presence_heartbeat")
     def handle_presence_heartbeat(_data=None):
@@ -1078,12 +1115,7 @@ def register_socket_events():
             },
         )
         if (not was_online) and is_online_now:
-            socketio.emit(
-                "user_status",
-                {"username": username, "online": True},
-                skip_sid=request.sid,
-            )
-            _emit_group_presence_changed(username, True)
+            _broadcast_presence(username, True, skip_sid=request.sid)
 
     @socketio.on("get_user_status")
     def handle_get_user_status(data):
@@ -1125,6 +1157,11 @@ def register_socket_events():
 
         scope = context.get("scope")
         try:
+            if scope in ("private", "group"):
+                routes = durable_messaging.reaction_rooms(message_id, context)
+                if routes.get(username) != session.get("messaging_room"):
+                    emit("message_error", {"error": "Message unavailable"})
+                    return
             if scope == "private":
                 sender = context.get("sender")
                 recipient = context.get("recipient")
@@ -1157,8 +1194,9 @@ def register_socket_events():
                     "reactions": reactions,
                     "updated_by": username,
                 }
-                socketio.emit("message_reaction_updated", sender_payload, room=sender)
-                socketio.emit("message_reaction_updated", recipient_payload, room=recipient)
+                for target, room in durable_messaging.reaction_rooms(message_id, context).items():
+                    socketio.emit("message_reaction_updated",
+                                  sender_payload if target == sender else recipient_payload, room=room)
                 emit(
                     "message_reaction_applied",
                     sender_payload if username == sender else recipient_payload,
@@ -1198,7 +1236,8 @@ def register_socket_events():
                     "reactions": reactions,
                     "updated_by": username,
                 }
-                emit_group_event_to_members(group_id, "message_reaction_updated", payload)
+                for room in durable_messaging.group_rooms(message_id, group_id, active=True, lock=True).values():
+                    socketio.emit("message_reaction_updated", payload, room=room)
                 emit("message_reaction_applied", payload)
                 return
 
@@ -1206,21 +1245,47 @@ def register_socket_events():
         except ValueError as exc:
             emit("message_error", {"error": str(exc)})
         except Exception as exc:
-            logger.error("react_to_message error: %s", exc, exc_info=True)
+            logger.error("reaction_failed class=%s", type(exc).__name__)
             emit("message_error", {"error": "Failed to apply reaction"})
 
-    def reject_unavailable_sender(sender):
+    def reject_retired_socket(sender):
         from app.repositories import user_repository
-        account = user_repository.get_by_username(sender)
-        if not account or account.is_suspended or account.created_at.isoformat() != session.get("account_created_at"):
+        account = user_repository.get_by_username(sender, refresh=True)
+        if not account or account.is_suspended or policy_service.messaging_account(account) != session.get("messaging_account"):
             emit("message_error", {"error": "Account unavailable", "code": "account_unavailable"})
+            return True
+        return False
+
+    def reject_unavailable_sender(sender):
+        if reject_retired_socket(sender):
             return True
         if policy_service.terms_required(sender):
             emit("message_error", policy_service.TERMS_REQUIRED)
             return True
         return False
 
+    def retryable_database_errors(handler):
+        @wraps(handler)
+        def guarded(data):
+            try:
+                return handler(data)
+            except (PoolTimeout, OperationalError) as error:
+                from app.db import db
+                db.session.remove()
+                logger.warning("submission_database_unavailable class=%s", type(error).__name__)
+                payload = {"error": "Retry with the same message ID", "code": "database_unavailable"}
+                if isinstance(data, dict):
+                    cid, _ = _resolve_client_message_id(data.get("client_message_id"))
+                    if cid:
+                        payload["client_message_id"] = cid
+                    key = "group_id" if request.event["message"] == "send_group_message" else "to"
+                    if isinstance(data.get(key), (int, str)):
+                        payload[key] = data[key]
+                emit("message_error", payload)
+        return guarded
+
     @socketio.on("send_message")
+    @retryable_database_errors
     def handle_send_message(data):
         sender = session.get("username")
         if not sender:
@@ -1259,20 +1324,28 @@ def register_socket_events():
             )
             return
 
-        if attachment is not None and not isinstance(attachment, dict):
-            emit("message_error", {"error": "Invalid attachment payload"})
+        def reject_private(error, code):
+            emit("message_error", {
+                "error": error, "code": code, "client_message_id": client_message_id,
+                "to": recipient if isinstance(recipient, str) else None,
+            })
+
+        if not isinstance(recipient, str) or not recipient.strip() or (
+            message_type is not None and not isinstance(message_type, str)
+        ):
+            reject_private("Invalid recipient or type", "invalid_content")
             return
 
-        if "sender_public_key" in data:
+        if attachment is not None and not isinstance(attachment, dict):
+            reject_private("Invalid attachment payload", "invalid_attachment_payload")
+            return
+
+        if not durable_messaging.enabled() and "sender_public_key" in data:
             from app.repositories import user_repository
 
             account = user_repository.get_by_username_for_key_check(sender)
             if not account or not account.public_key or data["sender_public_key"] != account.public_key:
-                emit("message_error", {
-                    "error": "Encrypted messaging moved to another phone",
-                    "code": "stale_sender_key",
-                    "client_message_id": client_message_id,
-                })
+                reject_private("Encrypted messaging moved to another phone", "stale_sender_key")
                 return
 
         try:
@@ -1290,30 +1363,33 @@ def register_socket_events():
                 sender_encrypted_message=sender_encrypted_message,
                 sender_encrypted_key=sender_encrypted_key,
                 client_message_id=client_message_id,
+                sender_incarnation=session.get("account_created_at"),
+                sender_key=(data.get("sender_public_key") or "") if (
+                    "sender_public_key" in data or "recipient_public_key" in data) else None,
+                recipient_key=(data.get("recipient_public_key") or "") if "recipient_public_key" in data else None,
             )
+        except durable_messaging.StaleSenderKey:
+            reject_private("Encrypted messaging moved to another phone", "stale_sender_key")
+            return
+        except durable_messaging.StaleRecipientKey:
+            reject_private("Refresh recipient key", "stale_recipient_key")
+            return
         except ValueError as exc:
-            emit("message_error", {"error": str(exc)})
+            reject_private(str(exc), "invalid_content")
             return
         except PermissionError as exc:
-            emit(
-                "message_error",
-                {"error": str(exc), "code": "blocked"},
-            )
+            reject_private(str(exc), "blocked")
             return
 
-        if created:
+        recipient_room = None
+        if created and not durable_messaging.enabled():
+            recipient_room = durable_messaging.legacy_rooms([recipient], payload).get(recipient)
+        if recipient_room:
             recipient_payload = dict(payload)
             recipient_payload.pop("sender_encrypted_message", None)
             recipient_payload.pop("sender_encrypted_key", None)
-            socketio.emit("new_message", recipient_payload, room=recipient)
+            socketio.emit("new_message", recipient_payload, room=recipient_room)
             push_notification_service.enqueue_notification(recipient, "private", payload["message_id"], sender=sender)
-            logger.debug(
-                "Emitting new_message to %s: type=%s, sample=%s",
-                recipient,
-                type(recipient_payload).__name__,
-                str(recipient_payload)[:300],
-            )
-
             if is_user_online(recipient):
                 message_service.ack_transient_messages(
                     recipient,
@@ -1350,7 +1426,7 @@ def register_socket_events():
                 sync_reason="outgoing_message",
             )
 
-            socketio.emit("contacts_updated", recipient_contacts_update, room=recipient)
+            socketio.emit("contacts_updated", recipient_contacts_update, room=recipient_room)
             emit("contacts_updated", sender_contacts_update)
 
         emit(
@@ -1387,9 +1463,137 @@ def register_socket_events():
             )
         return ignored
 
+    @socketio.on("sync_v2")
+    def sync_v2(data):
+        from app.db import db
+        from app.services.message_sync import page, SyncAccountUnavailable
+        username = session.get("username")
+        owner = session.get("messaging_account")
+        if not username or not owner or not current_app.config.get("MESSAGING_SYNC_V2") or not isinstance(data, dict):
+            return
+        cursor = data.get("cursor")
+        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 1024):
+            emit("sync_error_v2", {"code": "invalid_cursor", "username": username})
+            return
+        # Reject overlapping reads before SQL preflight. The set contains only
+        # in-flight owners, so disconnects cannot leak per-account state.
+        limit = _resolve_positive_int(current_app.config.get("MESSAGING_SYNC_CONCURRENCY"), 4, 1)
+        with _sync_lock:
+            admitted = owner not in _sync_active and len(_sync_active) < limit
+            if admitted:
+                _sync_active.add(owner)
+        if not admitted:
+            emit("sync_error_v2", dict(code="busy", username=username))
+            return
+        try:
+            if reject_unavailable_sender(username):
+                return
+            result = page(username, cursor, 50, expected_account=owner)
+        except SyncAccountUnavailable:
+            emit("message_error", dict(code="account_unavailable", error="Account unavailable"))
+            return
+        except ValueError:
+            db.session.rollback()
+            emit("sync_error_v2", dict(code="invalid_cursor", previous=cursor, username=username))
+            return
+        except (PoolTimeout, OperationalError):
+            db.session.remove()
+            emit("sync_error_v2", dict(code="busy", username=username))
+            return
+        finally:
+            with _sync_lock:
+                _sync_active.discard(owner)
+        emit("changes_v2", dict(result, previous=cursor, username=username))
+
+    @socketio.on("receipts_v2")
+    def receive_receipts(data):
+        username = session.get("username")
+        if not username or not durable_messaging.enabled() or not isinstance(data, dict):
+            return
+        ids = data.get("message_ids")
+        read = data.get("read")
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 100 or not isinstance(read, bool)
+                or not all(isinstance(mid, str) and 0 < len(mid) <= 64 for mid in ids)):
+            emit("message_error", {"code": "invalid_receipts"})
+            return
+        if reject_unavailable_sender(username):
+            return
+        changes = durable_messaging.receipts(username, ids, read, expected_account=session["messaging_account"])
+        if changes is None:
+            emit("message_error", {"error": "Account unavailable", "code": "account_unavailable"})
+            return
+        emit("receipts_confirmed_v2", {"read": read, "message_ids": ids, "username": username})
+        batches = {}
+        routes = durable_messaging.sender_rooms(changes)
+        for mid, sender, group in changes:
+            if mid in routes:
+                batches.setdefault((routes[mid], group), []).append(mid)
+        for (sender, group), mids in batches.items():
+            body = {"group_id": group} if group else {"chat_id": username}
+            body["message_ids"] = mids
+            prefix = "group_" if group else ""
+            status = "seen" if read else "delivered"
+            socketio.emit(f"{prefix}{status}_messages_status", body, room=sender)
+        # A cursor client drains its own pages. Replaying a whole pending page per
+        # partial receipt batch can multiply traffic on a large reconnect.
+        if current_app.config.get("MESSAGING_SYNC_V2") and data.get("sync_v2") is True:
+            return
+        if any(group is None for _, _, group in changes):
+            _emit_pending_messages_chunk(username)
+        for group in {gid for _, _, gid in changes if gid}:
+            _emit_pending_group_messages_chunk(username, group)
+
+    def scoped_legacy_receipts(username, ids, read, *, chat_id=None, group_id=None, ignored=None):
+        """Keep old acknowledgement shapes while sharing the v2 authorization transaction."""
+        total = 0
+        ids = list(dict.fromkeys(ids))
+        for start in range(0, len(ids), 100):
+            delivered_now = set()
+            changes = durable_messaging.receipts(
+                username, ids[start:start + 100], read, expected_account=session["messaging_account"],
+                private_sender=chat_id, group_id=group_id, delivered_now=delivered_now)
+            if changes is None:
+                emit("message_error", {"error": "Account unavailable", "code": "account_unavailable"})
+                return
+            total += len(changes)
+            routes = durable_messaging.sender_rooms(changes)
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            offline = {}
+            for mid, sender, gid in changes:
+                if mid not in routes or sender == username:
+                    continue
+                room = routes[mid]
+                fields = dict(group_id=gid) if gid is not None else dict(chat_id=username)
+                events = []
+                prefix = "group_" if gid is not None else ""
+                if not read or mid in delivered_now:
+                    events.append((prefix + "message_delivered", dict(fields, message_id=mid,
+                                   delivered_to=username, delivered_at=now)))
+                if read:
+                    events.append((prefix + "message_seen", dict(fields, message_id=mid, seen_by=username, seen_at=now)))
+                for event, body in events:
+                    socketio.emit(event, body, room=room)
+                    if gid is None:
+                        offline.setdefault(room, []).append(dict(event=event, payload=body))
+            if offline and not is_user_online(chat_id):
+                for room, events in offline.items():
+                    message_service.queue_message_deletion_events_batch(room, events)
+        result = dict(group_id=group_id) if group_id is not None else dict(chat_id=chat_id, ignored=ignored)
+        result["marked" if read else "removed"] = total
+        emit(("group_" if group_id is not None else "") + ("read_confirmed" if read else "ack_confirmed"), result)
+        if not read:
+            if group_id is None:
+                _emit_pending_messages_chunk(username)
+            else:
+                from app.repositories import group_repository
+                group = group_repository.get_group_by_id(group_id)
+                _emit_pending_group_messages_chunk(username, group_id, group.name if group else None)
+
     @socketio.on("ack_messages")
     def handle_ack_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1442,6 +1646,8 @@ def register_socket_events():
             _emit_pending_messages_chunk(username)
             return
 
+        if durable_messaging.enabled():
+            return scoped_legacy_receipts(username, ack_message_ids, False, chat_id=chat_id, ignored=ignored)
         removed, removed_payloads = message_service.ack_messages_with_payloads(
             username, ack_message_ids
         )
@@ -1455,6 +1661,8 @@ def register_socket_events():
                 continue
             delivered_ids_by_sender.setdefault(sender, []).append(message_id)
 
+        destinations = durable_messaging.sender_rooms([
+            (mid, sender, None) for sender, ids in delivered_ids_by_sender.items() for mid in ids])
         for sender, sender_message_ids in delivered_ids_by_sender.items():
             message_service.mark_private_messages_delivered_batch(
                 sender, username, sender_message_ids
@@ -1462,6 +1670,9 @@ def register_socket_events():
             offline_events = []
             sender_online = is_user_online(sender)
             for message_id in sender_message_ids:
+                room = destinations.get(message_id)
+                if not room:
+                    continue
                 delivered_payload = {
                     "chat_id": username,
                     "message_id": message_id,
@@ -1471,7 +1682,7 @@ def register_socket_events():
                 socketio.emit(
                     "message_delivered",
                     delivered_payload,
-                    room=sender,
+                    room=room,
                 )
                 if not sender_online:
                     offline_events.append(
@@ -1483,7 +1694,7 @@ def register_socket_events():
 
             if offline_events:
                 message_service.queue_message_deletion_events_batch(
-                    sender,
+                    destinations[offline_events[0]["payload"]["message_id"]],
                     offline_events,
                 )
 
@@ -1520,6 +1731,8 @@ def register_socket_events():
     @socketio.on("mark_read_messages")
     def handle_mark_read_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1571,12 +1784,18 @@ def register_socket_events():
             )
             return
 
+        if durable_messaging.enabled():
+            return scoped_legacy_receipts(username, readable_ids, True, chat_id=chat_id, ignored=ignored)
         message_service.mark_private_messages_seen_batch(chat_id, username, readable_ids)
         seen_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         sender_online = is_user_online(chat_id)
         offline_events = []
 
+        destinations = durable_messaging.sender_rooms([(mid, chat_id, None) for mid in readable_ids])
         for message_id in readable_ids:
+            room = destinations.get(message_id)
+            if not room:
+                continue
             seen_payload = {
                 "chat_id": username,
                 "message_id": message_id,
@@ -1586,7 +1805,7 @@ def register_socket_events():
             socketio.emit(
                 "message_seen",
                 seen_payload,
-                room=chat_id,
+                room=room,
             )
             if not sender_online:
                 offline_events.append(
@@ -1598,7 +1817,7 @@ def register_socket_events():
 
         if offline_events:
             message_service.queue_message_deletion_events_batch(
-                chat_id,
+                destinations[offline_events[0]["payload"]["message_id"]],
                 offline_events,
             )
 
@@ -1614,6 +1833,8 @@ def register_socket_events():
     @socketio.on("sync_private_chat_read_state")
     def handle_sync_private_chat_read_state(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1627,12 +1848,15 @@ def register_socket_events():
             emit("message_error", {"error": "chat_id is required"})
             return
 
-        synced = message_service.sync_private_chat_read_state(
+        synced = {} if durable_messaging.enabled() else message_service.sync_private_chat_read_state(
             recipient=username,
             sender=chat_id,
         )
         synced_ids = synced.get("message_ids") or []
+        destinations = durable_messaging.sender_rooms([(mid, chat_id, None) for mid in synced_ids])
+        synced_ids = [mid for mid in synced_ids if mid in destinations]
         if synced_ids:
+            room = destinations[synced_ids[0]]
             delivered_payload = {
                 "chat_id": username,
                 "message_ids": synced_ids,
@@ -1644,16 +1868,16 @@ def register_socket_events():
             socketio.emit(
                 "delivered_messages_status",
                 delivered_payload,
-                room=chat_id,
+                room=room,
             )
             socketio.emit(
                 "seen_messages_status",
                 seen_payload,
-                room=chat_id,
+                room=room,
             )
             if not is_user_online(chat_id):
                 message_service.queue_message_deletion_events_batch(
-                    chat_id,
+                    room,
                     [
                         {
                             "event": "delivered_messages_status",
@@ -1696,6 +1920,8 @@ def register_socket_events():
     @socketio.on("get_delivered_messages")
     def handle_get_delivered_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1731,6 +1957,8 @@ def register_socket_events():
     @socketio.on("get_seen_messages")
     def handle_get_seen_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1766,6 +1994,8 @@ def register_socket_events():
     @socketio.on("join_group")
     def handle_join_group(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1783,7 +2013,7 @@ def register_socket_events():
                 emit("message_error", {"error": "You are not a member of this group"})
                 return
         except Exception as exc:
-            logger.warning("join_group membership check failed for %s: %s", username, exc)
+            logger.warning("join_membership_failed class=%s", type(exc).__name__)
             emit("message_error", {"error": "Failed to verify group membership"})
             return
 
@@ -1803,7 +2033,7 @@ def register_socket_events():
         online_payload = get_group_online_users_payload(group_id)
         if online_payload is not None:
             emit("group_online_users", online_payload)
-        marked_as_read = _sync_group_read_state(username=username, group_id=group_id)
+        marked_as_read = 0 if durable_messaging.enabled() else _sync_group_read_state(username=username, group_id=group_id)
         emit(
             "group_read_state_synced",
             {
@@ -1835,18 +2065,15 @@ def register_socket_events():
         try:
             socketio.server.leave_room(request.sid, room_name, namespace="/")
         except Exception as exc:
-            logger.warning(
-                "Failed to leave room sid=%s room=%s: %s",
-                request.sid,
-                room_name,
-                exc,
-            )
+            logger.warning("leave_room_failed class=%s", type(exc).__name__)
         _track_group_room_leave(request.sid, normalized_group_id)
         emit("group_left", {"group_id": normalized_group_id})
 
     @socketio.on("get_group_online_users")
     def handle_get_group_online_users(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -1864,11 +2091,7 @@ def register_socket_events():
                 emit("message_error", {"error": "You are not a member of this group"})
                 return
         except Exception as exc:
-            logger.warning(
-                "get_group_online_users membership check failed for %s: %s",
-                username,
-                exc,
-            )
+            logger.warning("online_membership_failed class=%s", type(exc).__name__)
             emit("message_error", {"error": "Failed to verify group membership"})
             return
 
@@ -1889,18 +2112,25 @@ def register_socket_events():
             emit("message_error", {"error": "group_id is required"})
             return
 
-        group_id = data.get("group_id")
-        is_typing = bool(data.get("is_typing", True))
+        raw_id = data.get("group_id")
+        is_typing = data.get("is_typing", True)
+        if (type(raw_id) not in (str, int) or not str(raw_id).isascii() or not str(raw_id).isdigit()
+                or len(str(raw_id)) > 10 or not 0 < int(raw_id) <= 2147483647 or type(is_typing) is not bool):
+            return
+        group_id = int(raw_id)
+        if durable_messaging.enabled() and not _allow_typing(request.sid, group_id, is_typing):
+            return
 
         try:
             from app.repositories import group_repository, user_repository
 
             user = user_repository.get_by_username(username)
-            if not user or not group_repository.is_member(group_id, user.id):
+            if (not user or user.is_suspended or user.created_at.isoformat() != session.get("account_created_at")
+                    or not group_repository.is_member(group_id, user.id)):
                 emit("message_error", {"error": "You are not a member of this group"})
                 return
         except Exception as exc:
-            logger.warning("group_typing membership check failed for %s: %s", username, exc)
+            logger.warning("typing_membership_failed class=%s", type(exc).__name__)
             emit("message_error", {"error": "Failed to verify group membership"})
             return
 
@@ -1921,6 +2151,7 @@ def register_socket_events():
         )
 
     @socketio.on("send_group_message")
+    @retryable_database_errors
     def handle_send_group_message(data):
         sender = session.get("username")
         if not sender:
@@ -1951,6 +2182,7 @@ def register_socket_events():
 
         def emit_group_message_error(error, code):
             payload = {
+                "group_id": group_id,
                 "error": error,
                 "code": code,
             }
@@ -1994,7 +2226,7 @@ def register_socket_events():
                 return
             is_public_room = bool(group.is_public_room)
 
-            if not is_public_room and "sender_public_key" in data:
+            if not durable_messaging.enabled() and not is_public_room and "sender_public_key" in data:
                 active_sender = user_repository.get_by_username_for_key_check(sender)
                 if not active_sender or not active_sender.public_key or data["sender_public_key"] != active_sender.public_key:
                     emit_group_message_error("Encrypted messaging moved to another phone", "stale_sender_key")
@@ -2051,7 +2283,7 @@ def register_socket_events():
                     )
                     return
 
-            if client_message_id:
+            if client_message_id and not durable_messaging.enabled():
                 existing_payload = message_service.get_group_message_by_client_message_id(
                     sender=sender,
                     group_id=normalized_group_id,
@@ -2091,6 +2323,34 @@ def register_socket_events():
                 encryption_mode=("none" if is_public_room else "e2ee"),
             )
 
+            if durable_messaging.enabled():
+                try:
+                    canonical, created = durable_messaging.accept(
+                        payload, membership_version=membership_version,
+                        member_public_keys=data.get("member_public_keys"),
+                        sender_key=(data.get("sender_public_key") or "") if "sender_public_key" in data else None,
+                        sender_incarnation=session.get("account_created_at"),
+                    )
+                except durable_messaging.StaleSenderKey:
+                    emit_group_message_error("Encrypted messaging moved to another phone", "stale_sender_key")
+                    return
+                except durable_messaging.IncompleteAudience:
+                    emit_group_message_error("Refresh group encryption keys", "group_keys_changed")
+                    return
+                except PermissionError:
+                    emit_group_message_error("Membership required", "not_group_member")
+                    return
+                emit("group_message_sent", {
+                    "group_id": group_id, "message_id": canonical["message_id"],
+                    "client_message_id": client_message_id, "timestamp": canonical["timestamp"],
+                    "type": canonical["type"],
+                })
+                if created and is_public_room:
+                    public_room_message_expiry_service.schedule_public_room_message_expiration_from_payload(
+                        current_app._get_current_object(), group_id=normalized_group_id, payload=canonical,
+                    )
+                return
+
             side_effects_enqueued = async_task_service.enqueue_group_message_side_effects(
                 sender=sender,
                 group_id=normalized_group_id,
@@ -2109,12 +2369,7 @@ def register_socket_events():
                         expected_membership_version=membership_version,
                     )
                 else:
-                    logger.error(
-                        "Group side effects unavailable sender=%s group_id=%s message_id=%s",
-                        sender,
-                        group_id,
-                        payload.get("message_id"),
-                    )
+                    logger.error("group_side_effects_unavailable")
                     emit_group_message_error(
                         "Group messaging is temporarily unavailable. Please retry.",
                         "group_side_effects_unavailable",
@@ -2161,10 +2416,12 @@ def register_socket_events():
                 canonical_payload,
                 member_usernames,
             )
+            rooms = durable_messaging.legacy_rooms(member_usernames, canonical_payload, normalized_group_id)
             for member_username in member_usernames:
-                if not delivery_guard.can_dispatch_to(member_username):
+                if member_username not in rooms or not delivery_guard.can_dispatch_to(member_username):
                     continue
-                authorized_sids = _authorized_group_sids(member_username, normalized_group_id)
+                authorized_sids = _authorized_group_sids(
+                    member_username, normalized_group_id, account_room=rooms[member_username])
                 if not authorized_sids:
                     continue
                 recipient_payload = recipient_payloads.get(member_username)
@@ -2186,13 +2443,17 @@ def register_socket_events():
                 "type": canonical_payload["type"],
             })
 
+        except (PoolTimeout, OperationalError):
+            raise
         except Exception as exc:
-            logger.error("send_group_message error: %s", exc, exc_info=True)
+            logger.error("send_group_message error=%s", type(exc).__name__)
             emit_group_message_error("Failed to send group message", "group_send_failed")
 
     @socketio.on("get_contacts_status")
     def handle_get_contacts_status(data=None):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2218,6 +2479,8 @@ def register_socket_events():
     @socketio.on("ack_group_messages")
     def handle_ack_group_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2250,6 +2513,8 @@ def register_socket_events():
             emit("message_error", {"error": "You are not a member of this group"})
             return
 
+        if durable_messaging.enabled():
+            return scoped_legacy_receipts(username, normalized_message_ids, False, group_id=group_id)
         removed, removed_payloads = message_service.ack_group_messages_with_payloads(
             username, group_id, normalized_message_ids
         )
@@ -2259,7 +2524,10 @@ def register_socket_events():
             for payload in removed_payloads
             if payload.get("message_id") and payload.get("from") != username
         ]
+        destinations = durable_messaging.sender_rooms([(mid, sender, group_id) for sender, mid in delivered_pairs])
         for sender, message_id in delivered_pairs:
+            if message_id not in destinations:
+                continue
             socketio.emit(
                 "group_message_delivered",
                 {
@@ -2268,7 +2536,7 @@ def register_socket_events():
                     "delivered_to": username,
                     "delivered_at": delivered_at,
                 },
-                room=sender,
+                room=destinations[message_id],
             )
 
         emit("ack_group_confirmed", {"group_id": group_id, "removed": removed})
@@ -2282,6 +2550,8 @@ def register_socket_events():
     @socketio.on("mark_read_group_messages")
     def handle_mark_read_group_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2312,6 +2582,8 @@ def register_socket_events():
             emit("message_error", {"error": "You are not a member of this group"})
             return
 
+        if durable_messaging.enabled():
+            return scoped_legacy_receipts(username, normalized_message_ids, True, group_id=group_id)
         marked, seen_payloads = message_service.mark_group_messages_seen_with_payloads(
             username=username,
             group_id=group_id,
@@ -2323,10 +2595,12 @@ def register_socket_events():
 
         seen_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         delivered_at = seen_at
+        destinations = durable_messaging.sender_rooms([
+            (item.get("message_id"), item.get("from"), group_id) for item in seen_payloads])
         for payload in seen_payloads:
             sender = payload.get("from")
             message_id = payload.get("message_id")
-            if not sender or not message_id or sender == username:
+            if not sender or message_id not in destinations or sender == username:
                 continue
 
             if payload.get("delivered_now"):
@@ -2338,7 +2612,7 @@ def register_socket_events():
                         "delivered_to": username,
                         "delivered_at": delivered_at,
                     },
-                    room=sender,
+                    room=destinations[message_id],
                 )
 
             socketio.emit(
@@ -2349,7 +2623,7 @@ def register_socket_events():
                     "seen_by": username,
                     "seen_at": seen_at,
                 },
-                room=sender,
+                room=destinations[message_id],
             )
 
         emit("group_read_confirmed", {"group_id": group_id, "marked": marked})
@@ -2357,6 +2631,8 @@ def register_socket_events():
     @socketio.on("get_group_delivered_messages")
     def handle_get_group_delivered_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2399,6 +2675,8 @@ def register_socket_events():
     @socketio.on("get_group_seen_messages")
     def handle_get_group_seen_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2438,9 +2716,53 @@ def register_socket_events():
             },
         )
 
+    def durable_delete(data, operation):
+        group = operation.startswith("delete_group_")
+        local = operation.endswith("_for_me")
+        account = session.get("username")
+        if not account or not isinstance(data, dict):
+            emit("message_error", {"error": "Invalid deletion request"})
+            return
+        mid = data.get("message_id")
+        scope = "group_id" if group else "chat_id"
+        destination = data.get(scope)
+        if (not isinstance(mid, str) or not mid.strip() or len(mid) > 64 or
+                (group and (not str(destination).isascii() or not str(destination).isdigit()
+                            or len(str(destination)) > 10 or not 0 < int(destination) <= 2147483647)) or
+                (not group and (not isinstance(destination, str) or not destination.strip()))):
+            emit("message_error", {"error": "Invalid deletion request"})
+            return
+        fields = {"message_id": mid.strip(), scope: int(destination) if group else destination.strip()}
+        code, targets = durable_messaging.delete_message(
+            account, session.get("account_created_at"), fields["message_id"], local=local,
+            group_id=fields.get("group_id"), chat_id=fields.get("chat_id"))
+        if code:
+            reason = {"delete_not_found": "Message not found", "delete_forbidden": "Deletion not allowed",
+                      "not_group_member": "You are not a member of this group"}.get(code, "Account unavailable")
+            emit("message_error", dict(fields, operation=operation, code=code, error=reason))
+            return
+        prefix = "group_message" if group else "message"
+        suffix = "_for_me" if local else ""
+        emit(f"{prefix}_delete{suffix}_confirmed", fields)
+        event = f"{prefix}_deleted{suffix}"
+        payload = dict(fields, deleted_by=account, deleted_at=datetime.now(timezone.utc).isoformat())
+        for target, room in targets.items():
+            notice = payload if group or target == account else dict(payload, chat_id=account)
+            try:
+                socketio.emit(event, notice, room=room)
+                message_service.queue_message_deletion_event(room, event, notice)
+            except Exception as error:
+                # The SQL tombstone and sync trigger committed before this advisory notification.
+                logger.warning("delete_notification_failed class=%s", type(error).__name__)
+
     @socketio.on("delete_message")
+    @retryable_database_errors
     def handle_delete_message(data):
+        if durable_messaging.enabled():
+            return durable_delete(data, "delete_message")
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2474,6 +2796,10 @@ def register_socket_events():
             emit("message_error", {"error": "Message not found in this chat"})
             return
 
+        targets = durable_messaging.legacy_rooms([counterpart, username], meta)
+        if targets.get(username) != session["messaging_room"]:
+            emit("message_error", {"error": "Message unavailable"})
+            return
         message_service.ack_messages(counterpart, [message_id])
         message_service.mark_private_message_deleted(
             username=counterpart,
@@ -2486,16 +2812,20 @@ def register_socket_events():
             "deleted_by": username,
             "deleted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         }
-        socketio.emit("message_deleted", payload, room=counterpart)
-        socketio.emit("message_deleted", payload, room=username)
-        message_service.queue_message_deletion_event(counterpart, "message_deleted", payload)
-        message_service.queue_message_deletion_event(username, "message_deleted", payload)
+        for room in targets.values():
+            socketio.emit("message_deleted", payload, room=room)
+            message_service.queue_message_deletion_event(room, "message_deleted", payload)
         message_service.delete_message_metadata(message_id)
         emit("message_delete_confirmed", {"message_id": message_id, "chat_id": counterpart})
 
     @socketio.on("delete_message_for_me")
+    @retryable_database_errors
     def handle_delete_message_for_me(data):
+        if durable_messaging.enabled():
+            return durable_delete(data, "delete_message_for_me")
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2540,13 +2870,16 @@ def register_socket_events():
             "deleted_by": username,
             "deleted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         }
-        socketio.emit("message_deleted_for_me", payload, room=username)
-        message_service.queue_message_deletion_event(username, "message_deleted_for_me", payload)
+        room = session["messaging_room"]
+        socketio.emit("message_deleted_for_me", payload, room=room)
+        message_service.queue_message_deletion_event(room, "message_deleted_for_me", payload)
         emit("message_delete_for_me_confirmed", {"message_id": message_id, "chat_id": counterpart})
 
     @socketio.on("get_deleted_messages")
     def handle_get_deleted_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2580,8 +2913,13 @@ def register_socket_events():
         )
 
     @socketio.on("delete_group_message")
+    @retryable_database_errors
     def handle_delete_group_message(data):
+        if durable_messaging.enabled():
+            return durable_delete(data, "delete_group_message")
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2612,7 +2950,12 @@ def register_socket_events():
             return
 
         member_usernames = group_repository.get_group_member_usernames(group_id)
-        for member_username in member_usernames:
+        rooms = durable_messaging.legacy_rooms(member_usernames, meta, int(group_id))
+        if rooms.get(username) != session["messaging_room"]:
+            emit("message_error", {"error": "Message unavailable"})
+            return
+        message_service.mark_group_message_deleted(username=username, group_id=group_id, message_id=message_id)
+        for member_username in rooms:
             message_repository.ack_group_messages(member_username, group_id, [message_id])
 
         payload = {
@@ -2621,13 +2964,10 @@ def register_socket_events():
             "deleted_by": username,
             "deleted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         }
-        emit_group_event_to_members(
-            group_id=group_id,
-            event_name="group_message_deleted",
-            payload=payload,
-        )
+        for room in rooms.values():
+            socketio.emit("group_message_deleted", payload, room=room)
 
-        for member_username in member_usernames:
+        for member_username, room in rooms.items():
             if member_username == username:
                 continue
             message_service.mark_group_message_deleted(
@@ -2636,7 +2976,7 @@ def register_socket_events():
                 message_id=message_id,
             )
             message_service.queue_message_deletion_event(
-                member_username,
+                room,
                 "group_message_deleted",
                 payload,
             )
@@ -2645,8 +2985,13 @@ def register_socket_events():
         emit("group_message_delete_confirmed", {"group_id": group_id, "message_id": message_id})
 
     @socketio.on("delete_group_message_for_me")
+    @retryable_database_errors
     def handle_delete_group_message_for_me(data):
+        if durable_messaging.enabled():
+            return durable_delete(data, "delete_group_message_for_me")
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return
@@ -2688,9 +3033,10 @@ def register_socket_events():
             "deleted_by": username,
             "deleted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         }
-        socketio.emit("group_message_deleted_for_me", payload, room=username)
+        room = session["messaging_room"]
+        socketio.emit("group_message_deleted_for_me", payload, room=room)
         message_service.queue_message_deletion_event(
-            username,
+            room,
             "group_message_deleted_for_me",
             payload,
         )
@@ -2699,6 +3045,8 @@ def register_socket_events():
     @socketio.on("get_group_deleted_messages")
     def handle_get_group_deleted_messages(data):
         username = session.get("username")
+        if username and reject_retired_socket(username):
+            return
         if not username:
             emit("message_error", {"error": "Unauthorized"})
             return

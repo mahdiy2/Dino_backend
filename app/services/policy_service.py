@@ -42,9 +42,30 @@ def account_digest(username):
     return hmac.new(secret, b"deleted-account:" + username.encode(), hashlib.sha256).hexdigest()
 
 
+def messaging_account(user):
+    """Stable local partition across refresh and key changes, distinct on name reuse."""
+    identity = f"dino-messaging-v1:{user.id}:{user.created_at.isoformat(timespec='microseconds')}"
+    return hashlib.sha256(identity.encode("ascii")).hexdigest()
+
+
+def messaging_room(user):
+    # Longer than the 80-character username limit, disjoint from group and SID rooms.
+    return "dino:messaging:account:" + messaging_account(user)
+
+
+def may_read_legacy_events(username):
+    # A username-only list cannot prove ownership across account deletion.
+    return db.session.get(DeletedAccount, account_digest(username)) is None
+
+
 def token_revoked(claims):
     username = claims.get("sub")
     if not isinstance(username, str):
         return False
     row = db.session.get(DeletedAccount, account_digest(username))
-    return bool(row and claims.get("iat", 0) <= row.revoked_through)
+    if row and claims.get("iat", 0) <= row.revoked_through:
+        return True
+    if "messaging_account" not in claims:
+        return False  # Already issued tokens retain the existing revocation policy.
+    user = user_repository.get_by_username(username)
+    return user is None or claims["messaging_account"] != messaging_account(user)

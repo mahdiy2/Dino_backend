@@ -286,6 +286,13 @@ class Config:
         default_origins=[],
         cors_origins=CORS_ALLOWED_ORIGINS,
     )
+    MESSAGING_EXTERNAL_SCHEDULER = _env_bool("MESSAGING_EXTERNAL_SCHEDULER", False)
+    MESSAGING_BACKFILL_VERIFIED = _env_bool("MESSAGING_BACKFILL_VERIFIED", False)
+    DURABLE_MESSAGING = _env_bool("DURABLE_MESSAGING", False)
+    MESSAGING_DURABLE_PUSH = _env_bool("MESSAGING_DURABLE_PUSH", False)
+    MESSAGING_UNREAD_PROJECTION = _env_bool("MESSAGING_UNREAD_PROJECTION", False)
+    MESSAGING_SYNC_V2 = _env_bool("MESSAGING_SYNC_V2", False)
+    MESSAGING_SYNC_CONCURRENCY = _env_int("MESSAGING_SYNC_CONCURRENCY", 4)
     SOCKETIO_MESSAGE_QUEUE = os.getenv("SOCKETIO_MESSAGE_QUEUE", "").strip() or None
     SOCKETIO_PING_TIMEOUT = _env_int("SOCKETIO_PING_TIMEOUT", 25)
     SOCKETIO_PING_INTERVAL = _env_int("SOCKETIO_PING_INTERVAL", 20)
@@ -311,6 +318,7 @@ class Config:
     )
 
     # Optional async task worker queue.
+    ASYNC_TASK_RETAIN_CLAIMS = _env_bool("ASYNC_TASK_RETAIN_CLAIMS", False)
     ASYNC_TASKS_ENABLED = _env_bool("ASYNC_TASKS_ENABLED", False)
     ASYNC_TASK_QUEUE_NAME = _env_str("ASYNC_TASK_QUEUE_NAME", "sec_message:async_tasks")
     ASYNC_TASK_RETRY_QUEUE_NAME = _env_str("ASYNC_TASK_RETRY_QUEUE_NAME", "")

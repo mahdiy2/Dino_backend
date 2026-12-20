@@ -10,7 +10,7 @@ from app.services.group_service import (
     PublicRoomOperationError,
 )
 from app.services import message_service
-from app.services.media_submission_replay import run_media_submission
+from app.services.media_submission_replay import attachment_admission, lock_attachment_owner, run_media_submission
 from app.socket_events import (
     emit_group_event_to_members,
     evict_user_from_group_room,
@@ -306,19 +306,12 @@ def delete_group(group_id):
 
 @group_bp.route("/<int:group_id>/attachments", methods=["POST"])
 @feature_session(require_terms=True)
+@attachment_admission
 def upload_group_attachment(group_id):
     username = feature_identity()
-
-    from app.repositories import user_repository
-    user = user_repository.get_by_username(username)
-    if not user:
-        return jsonify({"error": "User not found"}), 404
-
-    from app.repositories import group_repository as grp_repo
-    if not grp_repo.is_member(group_id, user.id):
-        return jsonify({"error": "You are not a member of this group"}), 403
-
     file = request.files.get("file") or request.files.get("attachment")
+    if not lock_attachment_owner(username, group_id):
+        return jsonify({"error": "Attachment unavailable for this account"}), 403
 
     def execute(submission):
         try:

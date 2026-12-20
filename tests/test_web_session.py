@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime
 import json
 import os
 import time
@@ -57,7 +58,7 @@ class WebSessionTest(unittest.TestCase):
         )
 
     def test_cookie_is_opaque_and_logout_revokes_session(self):
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
             response = self.sign_in()
@@ -79,7 +80,7 @@ class WebSessionTest(unittest.TestCase):
             self.assertEqual(self.sign_in().status_code, 401)
 
     def test_expired_session_does_not_restore(self):
-        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=SimpleNamespace(username="mina")):
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina")):
             self.assertEqual(self.sign_in().status_code, 200)
         WebSession.query.one().expires_at = int(time.time()) - 1
         db.session.commit()
@@ -109,7 +110,7 @@ class WebSessionTest(unittest.TestCase):
         path = "/api/notifications/web-push"
         push_key, subscription = self.push_fixture()
         headers = {"Origin": self.origin, "X-Dino-Expected-Account": "mina"}
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
             self.assertEqual(self.client.get(path, base_url=self.origin).status_code, 401)
@@ -129,7 +130,7 @@ class WebSessionTest(unittest.TestCase):
         path = "/api/notifications/web-push"
         _, subscription = self.push_fixture()
         headers = {"Origin": self.origin, "X-Dino-Expected-Account": "mina"}
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
             self.assertEqual(self.sign_in().status_code, 200)
@@ -169,12 +170,13 @@ class WebSessionTest(unittest.TestCase):
         path = self.path + "/keys"
         unauthenticated = self.client.get(path, base_url=self.origin)
         self.assertEqual(unauthenticated.status_code, 401)
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user):
             self.assertEqual(self.sign_in().status_code, 200)
         with patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
                 patch("app.routes.auth_routes.auth_service.get_key_status", return_value={"username": "mina", "public_key": "current"}), \
                 patch("app.routes.auth_routes.auth_service.rotate_public_key", return_value={"username": "mina", "group_ids": [], "notify_usernames": []}) as rotate, \
+                patch("app.routes.auth_routes.socketio.emit") as publish, \
                 patch("app.routes.auth_routes.auth_service.authenticate_user_credentials") as authenticate:
             read = self.client.get(path, base_url=self.origin)
             self.assertEqual(read.json["public_key"], "current")
@@ -189,10 +191,11 @@ class WebSessionTest(unittest.TestCase):
             accepted = self.client.post(path, base_url=self.origin, headers={"Origin": self.origin}, json={"password": "fixture", "public_key": "replacement"})
             self.assertEqual(accepted.status_code, 200)
             rotate.assert_called_once_with(username="mina", public_key="replacement")
+            publish.assert_called_once_with("account_public_key_updated", {"username": "mina"}, room="mina")
 
     def test_feature_routes_use_cookie_identity_and_require_origin_for_writes(self):
         base = "/api/activity-notifications"
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
                 patch("app.routes.activity_notification_routes.activity_notification_service.get_unread_count", return_value=2) as unread, \
@@ -225,7 +228,7 @@ class WebSessionTest(unittest.TestCase):
 
     def test_feature_routes_reject_expired_and_revoked_cookies(self):
         paths = ("/api/activity-notifications/unread-count", "/api/messages/inbox")
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
             self.assertEqual(self.sign_in().status_code, 200)
@@ -243,7 +246,7 @@ class WebSessionTest(unittest.TestCase):
 
     def test_messaging_inbox_preserves_bearer_and_checks_cookie_write_origin(self):
         path = "/api/messages/inbox"
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
                 patch("app.routes.message_routes.message_service.peek_messages", return_value=[]) as peek, \
@@ -269,7 +272,7 @@ class WebSessionTest(unittest.TestCase):
             consume.assert_called_with("native-user")
 
     def test_browser_can_load_its_paginated_inbox_contacts(self):
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         payload = {"contacts": [], "page": 2, "limit": 20, "total": 0}
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
@@ -280,6 +283,30 @@ class WebSessionTest(unittest.TestCase):
             self.assertEqual(response.json, payload)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             contacts.assert_called_once_with("mina", page=2, limit=20)
+            with patch("app.routes.contact_routes.contact_service.get_contacts_delta",
+                       return_value={"contacts": []}) as delta:
+                response = self.client.get("/api/contacts/delta?user=bob", base_url=self.origin)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                delta.assert_called_once_with("mina", ["bob"])
+
+    def test_browser_cookie_and_open_poll_reject_recreated_account(self):
+        app = self.context.app
+        socket = SocketIO(app, async_mode="threading", cors_allowed_origins=[self.origin])
+        install_browser_socket_middleware(app, socket.server)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina")
+        endpoint = "/socket.io/?EIO=4&transport=polling&web_session=1"
+        with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
+                patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
+            self.assertEqual(self.sign_in().status_code, 200)
+            handshake = self.client.get(endpoint, base_url=self.origin, headers={"Origin": self.origin})
+            sid = json.loads(handshake.get_data(as_text=True)[1:])["sid"]
+            user.id += 1
+            self.assertIsNone(self.client.get(self.path, base_url=self.origin).json["username"])
+            for url in (endpoint, endpoint + "&sid=" + sid):
+                self.assertEqual(self.client.get(url, base_url=self.origin, headers={"Origin": self.origin}).status_code, 401)
+            self.assertEqual(self.sign_in().status_code, 200)
+            self.assertEqual(self.client.get(endpoint, base_url=self.origin, headers={"Origin": self.origin}).status_code, 200)
 
     def test_browser_socket_polls_only_with_the_session_that_connected(self):
         app = self.context.app
@@ -293,7 +320,7 @@ class WebSessionTest(unittest.TestCase):
         endpoint = "/socket.io/?EIO=4&transport=polling&web_session=1"
         get_headers = {"Sec-Fetch-Site": "same-origin"}
         post_headers = {"Origin": self.origin}
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user):
             self.assertEqual(self.client.get(endpoint, base_url=self.origin, headers=get_headers).status_code, 401)
@@ -332,7 +359,7 @@ class WebSessionTest(unittest.TestCase):
             self.assertEqual(self.client.post(connected, base_url=self.origin, headers=post_headers, data="40{}").status_code, 401)
 
     def test_browser_message_upload_rejects_a_changed_account(self):
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
                 patch("app.routes.message_routes.run_media_submission") as upload:
@@ -345,7 +372,7 @@ class WebSessionTest(unittest.TestCase):
             upload.assert_not_called()
 
     def test_media_routes_use_browser_identity_and_protect_writes(self):
-        user = SimpleNamespace(username="mina", is_suspended=False)
+        user = SimpleNamespace(id=1, created_at=datetime(2020, 1, 1), username="mina", is_suspended=False)
         with patch("app.routes.web_session.auth_service.authenticate_user_credentials", return_value=user), \
                 patch("app.routes.web_session.user_repository.get_by_username", return_value=user), \
                 patch("app.routes.story_routes.get_story_feed", return_value={"user_stories": []}) as stories, \
@@ -370,6 +397,12 @@ class WebSessionTest(unittest.TestCase):
             self.assertEqual(create_post.call_args.args[0], "mina")
 
     def test_native_attachment_replay_rejects_a_mismatched_account(self):
+        from app.models.user_model import User
+        from app.services.policy_service import messaging_account
+        owner = User(username="mina", password_hash="disabled", public_key="fixture")
+        db.session.add(owner)
+        db.session.commit()
+        bound = create_access_token(identity="mina", additional_claims={"messaging_account": messaging_account(owner)})
         token = create_access_token(identity="mina")
         authorization = {"Authorization": f"Bearer {token}"}
         with patch("app.routes.message_routes.run_media_submission", return_value=("", 201)) as upload:
@@ -385,4 +418,11 @@ class WebSessionTest(unittest.TestCase):
                 headers={**authorization, "X-Dino-Expected-Account": "mina"},
             )
             self.assertEqual(accepted.status_code, 201)
+            upload.assert_called_once()
+            owner.created_at = datetime(2030, 1, 1)
+            db.session.commit()
+            replaced = self.client.post(path, base_url=self.origin, headers={
+                "Authorization": f"Bearer {bound}", "X-Dino-Expected-Account": "mina",
+            })
+            self.assertEqual(replaced.status_code, 403)
             upload.assert_called_once()

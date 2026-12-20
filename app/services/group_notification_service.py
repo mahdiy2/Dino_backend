@@ -38,7 +38,9 @@ def dispatch_group_message_side_effects(
         message_payload,
         eligible_recipients,
     )
-    deliverable_recipients = list(recipient_payloads.keys())
+    from app.services.durable_messaging import legacy_rooms
+    rooms = legacy_rooms(recipient_payloads.keys(), message_payload, group_id)
+    deliverable_recipients = [name for name in recipient_payloads if name in rooms]
 
     for member_username in deliverable_recipients:
         socketio.emit(
@@ -51,7 +53,7 @@ def dispatch_group_message_side_effects(
                 "timestamp": message_payload.get("timestamp", ""),
                 "message_id": message_payload.get("message_id", ""),
             },
-            room=member_username,
+            room=rooms[member_username],
         )
 
     pushed = message_repository.push_group_messages_to_members(

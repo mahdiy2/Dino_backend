@@ -1,0 +1,1 @@
+{"broker_restart": true, "gateways": 2, "canonical": 2, "duplicate_ack_reconciled": true, "outage_dispatch_attempts": 2, "outage_live_events": 1, "outage_sync_recovered": true, "post_restart_live": true, "read_confirmed": 2, "pending": 0}

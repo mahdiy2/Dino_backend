@@ -3,12 +3,56 @@ import hashlib
 import json
 import re
 import uuid
+import threading
+from functools import wraps
 
-from flask import current_app, jsonify, make_response, request
+from flask import current_app, g, jsonify, make_response, request
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.db import db
+
+
+_attachment_slots = threading.BoundedSemaphore(2)
+
+
+def attachment_admission(handler):
+    """Bound expensive parsing and storage separately from durable chat writes."""
+    @wraps(handler)
+    def admitted(*args, **kwargs):
+        if not current_app.config.get("DURABLE_MESSAGING"):
+            return handler(*args, **kwargs)
+        if not _attachment_slots.acquire(blocking=False):
+            return jsonify(error="Attachment service busy", code="busy"), 503, {"Retry-After": "2"}
+        try:
+            return handler(*args, **kwargs)
+        finally:
+            _attachment_slots.release()
+    return admitted
+
+
+def lock_attachment_owner(username, group_id=None):
+    """Serialize account deletion and membership removal with attachment receipts."""
+    from app.models.user_model import User
+    from app.models.group_model import GroupMember
+    from app.services import policy_service
+
+    owner = User.query.filter_by(username=username).populate_existing().with_for_update(read=True).first()
+    if not owner or owner.is_suspended:
+        return False
+    expected = getattr(g, "messaging_account", None)
+    if expected is not None:
+        if expected != policy_service.messaging_account(owner):
+            return False
+    else:
+        # Legacy JWTs have no account claim. Recheck the deletion fence after
+        # waiting for the account lock, including a deletion during body parsing.
+        from flask_jwt_extended import get_jwt
+        claims = get_jwt()
+        if claims.get("sub") != username or policy_service.token_revoked(claims):
+            return False
+    return group_id is None or GroupMember.query.filter_by(
+        group_id=group_id, user_id=owner.id).with_for_update(read=True).first() is not None
 
 
 class MediaSubmissionReceipt(db.Model):

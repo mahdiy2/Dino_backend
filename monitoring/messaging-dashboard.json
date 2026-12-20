@@ -1,0 +1,323 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "title": "DinoSocial messaging recovery",
+  "uid": "dino-messaging-recovery",
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Message dispatch",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_pending",
+          "legendFormat": "pending {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dino_messaging_due",
+          "legendFormat": "due {{instance}}",
+          "refId": "B"
+        },
+        {
+          "expr": "dino_messaging_retrying",
+          "legendFormat": "retrying {{instance}}",
+          "refId": "C"
+        },
+        {
+          "expr": "dino_messaging_expired_leases",
+          "legendFormat": "expired leases {{instance}}",
+          "refId": "D"
+        },
+        {
+          "expr": "dino_messaging_broker_failures",
+          "legendFormat": "broker failures {{instance}}",
+          "refId": "E"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Oldest outstanding message",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_oldest_seconds",
+          "legendFormat": "oldest seconds {{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Push work",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_push_failures",
+          "legendFormat": "push failures {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dino_messaging_provider_pending",
+          "legendFormat": "provider pending {{instance}}",
+          "refId": "B"
+        },
+        {
+          "expr": "dino_messaging_provider_retrying",
+          "legendFormat": "provider retrying {{instance}}",
+          "refId": "C"
+        },
+        {
+          "expr": "dino_messaging_provider_expired",
+          "legendFormat": "provider expired {{instance}}",
+          "refId": "D"
+        },
+        {
+          "expr": "dino_messaging_provider_expired_leases",
+          "legendFormat": "provider expired leases {{instance}}",
+          "refId": "E"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "PostgreSQL connections",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_connections",
+          "legendFormat": "connections {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dino_messaging_connection_limit",
+          "legendFormat": "connection limit {{instance}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Database contention",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_lock_waiters",
+          "legendFormat": "lock waiters {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dino_messaging_idle_transactions",
+          "legendFormat": "idle transactions {{instance}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Changes awaiting numbering (capped at 10,001)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_sync_dirty_capped",
+          "legendFormat": "sync dirty capped {{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Legacy task queues",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_legacy_ready",
+          "legendFormat": "ready {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dino_messaging_legacy_delayed",
+          "legendFormat": "delayed {{instance}}",
+          "refId": "B"
+        },
+        {
+          "expr": "dino_messaging_legacy_inflight",
+          "legendFormat": "inflight {{instance}}",
+          "refId": "C"
+        },
+        {
+          "expr": "dino_messaging_legacy_failed",
+          "legendFormat": "failed {{instance}}",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Legacy claim age and retry delay",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "expr": "dino_messaging_legacy_oldest_claim_seconds",
+          "legendFormat": "oldest claim seconds {{instance}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dino_messaging_legacy_retry_overdue_seconds",
+          "legendFormat": "retry overdue seconds {{instance}}",
+          "refId": "B"
+        }
+      ]
+    }
+  ]
+}

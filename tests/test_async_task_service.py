@@ -146,6 +146,22 @@ class TestAsyncTaskService(unittest.TestCase):
         self.assertEqual(self.fake_redis.zcard("test:async:queue:retry"), 0)
         self.assertEqual(self.fake_redis.llen("test:async:queue"), 0)
 
+    def test_malformed_envelopes_and_provider_errors_stay_out_of_diagnostics(self):
+        marker = "sensitive-fixture"
+        with self.app.app_context(), patch.object(async_task_service, "redis_client", self.fake_redis), \
+                self.assertLogs(self.app.logger, level="WARNING") as logs:
+            for raw in (marker, json.dumps([marker]), b"\xff"):
+                self.fake_redis.rpush("test:async:queue", raw)
+                self.assertFalse(async_task_service.process_one_pending_task(block_timeout_seconds=0))
+            self.assertEqual(self.fake_redis.llen("test:async:queue:failed"), 3)
+            self.fake_redis.rpush("test:async:queue", json.dumps({
+                "task_id": "id", "task_type": async_task_service.TASK_TYPE_MEDIA_POST_PROCESS, "payload": {},
+            }))
+            with patch.object(async_task_service, "_handle_media_post_process", side_effect=RuntimeError(marker)):
+                self.assertTrue(async_task_service.process_one_pending_task(block_timeout_seconds=0))
+            self.assertNotIn(marker, self.fake_redis.zrange("test:async:queue:retry", 0, -1)[0])
+        self.assertNotIn(marker, " ".join(logs.output))
+
     def test_group_side_effect_fallback_disabled_in_production(self):
         with self.app.app_context():
             self.app.config["APP_ENV"] = "production"

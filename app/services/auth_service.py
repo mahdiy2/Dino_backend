@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import base64
 import binascii
 import re
@@ -19,7 +19,7 @@ from app.repositories import (
     user_repository,
 )
 from app.repositories import follow_repository, group_repository
-from app.services import password_security, referral_service
+from app.services import password_security, referral_service, policy_service
 
 
 PENDING_REGISTRATION_TTL_SECONDS = 30 * 60
@@ -641,22 +641,42 @@ def authenticate_user_credentials(username, password, *, allow_suspended=False):
 
 def login(username, password):
     user = authenticate_user_credentials(username, password)
+    claims = {"messaging_account": policy_service.messaging_account(user)}
     return {
-        "access_token": create_access_token(identity=user.username),
-        "refresh_token": create_refresh_token(identity=user.username)
+        "access_token": create_access_token(identity=user.username, additional_claims=claims),
+        "refresh_token": create_refresh_token(identity=user.username, additional_claims=claims),
     }
 
 
-def refresh_access_token(username):
-    user = user_repository.get_by_username(username)
+def refresh_access_token(username, *, verified_refresh=None):
+    user = user_repository.lock_for_token_issue(username)
     if not user:
         raise AuthError("Unauthorized", status_code=401)
     if getattr(user, "is_suspended", False):
         raise AuthError("Account suspended", status_code=403)
 
-    return {
-        "access_token": create_access_token(identity=username)
-    }
+    claims = {"messaging_account": policy_service.messaging_account(user)}
+    # Only the verified refresh route can attest continuity with a legacy login.
+    # An ambiguous issuance second is insufficient evidence to migrate local work.
+    if verified_refresh is not None:
+        if verified_refresh.get("messaging_account", claims["messaging_account"]) != claims["messaging_account"]:
+            raise AuthError("Unauthorized", status_code=401)
+        issued = verified_refresh.get("iat")
+        identifier = verified_refresh.get("jti")
+        created = user.created_at.replace(tzinfo=timezone.utc).timestamp()
+        # Deletion can commit after the JWT blocklist callback, including in
+        # the same issuance second. Re-read its fence under the account lock.
+        from app.models.policy_model import DeletedAccount
+        retired = db.session.get(DeletedAccount, policy_service.account_digest(username), populate_existing=True)
+        if (verified_refresh.get("sub") != username or verified_refresh.get("type") != "refresh"
+                or type(issued) is not int or issued < int(created)
+                or (retired is not None and issued <= retired.revoked_through)):
+            raise AuthError("Unauthorized", status_code=401)
+        if ("messaging_account" not in verified_refresh and isinstance(identifier, str)
+                and identifier and issued > created):
+            claims["messaging_upgrade_from"] = identifier
+    return {"access_token": create_access_token(identity=username, additional_claims=claims)}
+
 
 _UNCONDITIONAL_KEY_REPLACEMENT = object()
 

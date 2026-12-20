@@ -7,6 +7,12 @@ class FakePipeline:
         self._redis = redis
         self._commands = []
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._commands.clear()
+
     def __getattr__(self, name):
         def _enqueue(*args, **kwargs):
             self._commands.append((name, args, kwargs))
@@ -38,7 +44,7 @@ class FakeRedis:
         self._sorted_sets.clear()
         self._strings.clear()
 
-    def pipeline(self):
+    def pipeline(self, transaction=True):
         return FakePipeline(self)
 
     def expire(self, key, _seconds):
@@ -211,13 +217,14 @@ class FakeRedis:
         return next_value
 
     # Sorted set ops
-    def zadd(self, key, mapping):
+    def zadd(self, key, mapping, gt=False):
         zset = self._sorted_sets.setdefault(key, {})
         added = 0
         for member, score in mapping.items():
             if member not in zset:
                 added += 1
-            zset[member] = float(score)
+            if not gt or member not in zset or float(score) > zset[member]:
+                zset[member] = float(score)
         return added
 
     def _zsorted(self, key, reverse=False):

@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from app.routes.web_session import feature_identity, feature_session
 from app.services.media_submission_replay import run_media_submission
 
@@ -228,9 +228,22 @@ def story_viewers_param_route(story_id):
         return jsonify({"error": str(exc)}), 400
 
 
+@story_bp.route("/story/reply/v2", methods=["POST"])
+@feature_session(require_terms=True)
+def durable_story_reply():
+    # A rollback must never turn an automatic replay into a non-idempotent POST.
+    if not current_app.config.get("DURABLE_MESSAGING"):
+        return jsonify({"error": "Durable story replies unavailable"}), 503
+    return _story_reply(require_id=True)
+
+
 @story_bp.route("/story/reply", methods=["POST"])
 @feature_session(require_terms=True)
 def story_reply_route():
+    return _story_reply(require_id=False)
+
+
+def _story_reply(*, require_id):
     username = feature_identity()
     payload = request.get_json(silent=True)
 
@@ -239,11 +252,16 @@ def story_reply_route():
 
     try:
         story_id = _parse_story_id_from_payload(payload)
-        reply_text = (payload.get("reply_text") or "").strip()
+        if require_id and not payload.get("client_message_id"):
+            raise ValueError("Missing story reply operation ID")
+        if not isinstance(payload.get("reply_text"), str):
+            raise ValueError("Invalid reply text")
+        reply_text = payload["reply_text"].strip()
         result = reply_to_story(
             username=username,
             story_id=story_id,
             reply_text=reply_text,
+            operation_id=payload.get("client_message_id"),
         )
         return jsonify(result), 200
     except PermissionError as exc:

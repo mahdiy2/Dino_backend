@@ -1,0 +1,1 @@
+{"proxy": "nginx", "affinity": "source_address", "gateways": 2, "lost_ack_recovered": true, "failover": true, "canonical": 2, "recipient_events": 2, "pending": 0}

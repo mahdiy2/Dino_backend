@@ -1,8 +1,7 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, g, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app.routes.web_session import feature_identity, feature_session
 from app.services import contact_service
-from app.services import follow_service
 from app.services import block_service
 from app.repositories import message_repository
 from app.models.user_model import User
@@ -51,9 +50,9 @@ def get_contacts():
 
 
 @contact_bp.route("/delta", methods=["GET"])
-@jwt_required()
+@feature_session()
 def get_contacts_delta():
-    username = get_jwt_identity()
+    username = feature_identity()
     users = request.args.getlist("user")
     if not users:
         raw_users = request.args.get("users", "")
@@ -66,19 +65,33 @@ def get_contacts_delta():
 def get_contact_public_key(username):
     requester = feature_identity()
 
-    user = User.query.filter_by(username=username).first()
+    from app.services import durable_messaging, policy_service
+    from datetime import timezone
+    accounts = {row.username: row for row in User.query.filter(
+        User.username.in_([requester, username]), User.is_suspended.is_(False)
+    ).populate_existing().order_by(User.id).with_for_update(read=True)}
+    viewer, user = accounts.get(requester), accounts.get(username)
+    if not viewer or (g.messaging_account is not None and
+                      policy_service.messaging_account(viewer) != g.messaging_account):
+        return jsonify({"error": "Account unavailable"}), 403
     if not user:
         return jsonify({"error": "User not found"}), 404
 
     if block_service.users_have_block_relation(requester, username):
         return jsonify({"error": "You cannot message this user"}), 403
 
-    is_contact = follow_service.is_user_following(requester, username)
-    has_conversation_history = (
-        message_repository.get_contact_timestamp_score(requester, username) is not None
-        or message_repository.get_contact_timestamp_score(username, requester) is not None
-    )
-    if not is_contact and not has_conversation_history:
+    allowed = username in message_repository.visible_contacts(requester, [username])
+    if not allowed and not durable_messaging.enabled() and (
+            policy_service.may_read_legacy_events(requester) and policy_service.may_read_legacy_events(username)):
+        # Preserve rollback support for contacts that exist only in the old
+        # sorted sets, but never trust a score predating either account.
+        cutoff = max(viewer.created_at, user.created_at).replace(tzinfo=timezone.utc).timestamp()
+        for owner, peer in ((requester, username), (username, requester)):
+            score = message_repository.get_contact_timestamp_score(owner, peer)
+            if score is not None and score >= cutoff:
+                allowed = True
+                break
+    if not allowed:
         return jsonify({"error": "Not in your contacts"}), 403
 
     return jsonify({"public_key": user.public_key})

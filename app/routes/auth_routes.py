@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 
 from app.services import auth_service
 from app.routes.web_session import browser_identity, handle_web_session
@@ -109,7 +109,7 @@ def logout():
 def refresh_token():
     username = get_jwt_identity()
     try:
-        return jsonify(auth_service.refresh_access_token(username)), 200
+        return jsonify(auth_service.refresh_access_token(username, verified_refresh=get_jwt())), 200
     except ValueError as e:
         return _auth_error_response(e, fallback_status_code=401)
 

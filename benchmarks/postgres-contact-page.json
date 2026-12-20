@@ -1,0 +1,20 @@
+{
+  "fixture": "tests.postgres_messaging.PostgresDelivery.check_contacts",
+  "source": "EXPLAIN (ANALYZE, FORMAT JSON)",
+  "heads": 1000,
+  "follow_only": 60,
+  "offset": 0,
+  "limit": 20,
+  "before": {"materialized_contacts": 1060, "page_sort_input_rows": 1060},
+  "after": {
+    "page_index": "ix_messaging_contact_page",
+    "page_index_scan": "Index Only Scan",
+    "page_index_rows": 20,
+    "follow_page_sort_loops": 0,
+    "final_sort_input_rows": 20,
+    "message_history_scans": 0,
+    "head_count_join_rows": 1000,
+    "follow_only_count_rows": 60
+  },
+  "limitations": "Disposable PostgreSQL, analyzed fixture. Counts still scan eligible rows. Offsets and suspended accounts increase page work."
+}

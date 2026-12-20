@@ -89,6 +89,8 @@ class TestSocketMessageFlow(unittest.TestCase):
             from app.models.chat_message_model import (
                 GroupMessage,
                 GroupMessageKeyRecipient,
+                MessageDispatch,
+                MessagePush,
                 GroupMessageRecipient,
                 GroupMessageUserDelete,
                 MessageReaction,
@@ -97,6 +99,8 @@ class TestSocketMessageFlow(unittest.TestCase):
             )
             from app.models.group_model import Group, GroupMember
 
+            self.db.session.query(MessagePush).delete()
+            self.db.session.query(MessageDispatch).delete()
             self.db.session.query(MessageReaction).delete()
             self.db.session.query(GroupMessageUserDelete).delete()
             self.db.session.query(PrivateMessageUserDelete).delete()
@@ -255,6 +259,69 @@ class TestSocketMessageFlow(unittest.TestCase):
         self.assertEqual(payload.get("encryption_mode"), "none")
         self.assertIn("expires_at", payload)
         self.assertFalse(bool(payload.get("encrypted_key")))
+
+    def test_pool_exhaustion_is_retryable_and_scoped(self):
+        from sqlalchemy.exc import TimeoutError as PoolTimeout
+        alice = self._connect(self.alice_token)
+        alice.get_received()
+        for event, destination in (("send_message", {"to": "bob"}), ("send_group_message", {"group_id": 1})):
+            with patch("app.repositories.user_repository.get_by_username", side_effect=PoolTimeout()):
+                alice.emit(event, dict(destination, client_message_id="op"))
+            reply, = alice.get_received()
+            self.assertEqual(reply["name"], "message_error")
+            self.assertEqual(reply["args"][0], dict(destination, code="database_unavailable",
+                             client_message_id="op", error="Retry with the same message ID"))
+
+    def test_external_scheduler_sweeps_only_due_public_rows_without_timers(self):
+        from app.services import public_room_message_expiry_service as expiry
+        from app.models.chat_message_model import GroupMessage
+        gid = self._create_public_room()
+        alice = self._connect(self.alice_token)
+        alice.emit("join_group", {"group_id": gid})
+        with patch.dict(self.app.config, MESSAGING_EXTERNAL_SCHEDULER=True), \
+                patch.object(expiry.threading, "Timer") as timer:
+            for n in range(3):
+                self._emit_group_message(alice, {"group_id": gid, "message": str(n), "type": "text"})
+            timer.assert_not_called()
+        with self.app.app_context():
+            rows = GroupMessage.query.filter_by(group_id=gid).order_by(GroupMessage.id).all()
+            self.assertEqual(len(rows), 3)
+            rows[0].expires_at = datetime.utcnow() - timedelta(seconds=1)
+            rows[1].expires_at = None
+            rows[1].timestamp = datetime.utcnow() - timedelta(hours=1)
+            self.db.session.commit()
+            self.assertEqual(expiry.expire_due_batch(limit=1), 1)
+            self.assertEqual(expiry.expire_due_batch(), 1)
+            self.assertEqual(expiry.expire_due_batch(), 0)
+            self.assertEqual(GroupMessage.query.filter_by(deleted_for_everyone=False).count(), 1)
+
+    def test_expiry_replaces_leased_delivery_and_recovers_after_cache_outage(self):
+        from app.services import durable_messaging as delivery, public_room_message_expiry_service as expiry
+        from app.models.chat_message_model import GroupMessage, MessageDispatch
+        gid = self._create_public_room()
+        alice = self._connect(self.alice_token)
+        alice.emit("join_group", {"group_id": gid})
+        with patch.dict(self.app.config, MESSAGING_EXTERNAL_SCHEDULER=True, DURABLE_MESSAGING=True), self.app.app_context():
+            self._emit_group_message(alice, {"group_id": gid, "message": "test", "type": "text",
+                                             "client_message_id": "expiry-op"})
+            row = GroupMessage.query.filter_by(group_id=gid).one()
+            row.expires_at = datetime.utcnow() - timedelta(seconds=1)
+            self.db.session.commit()
+            original, = delivery.claim()
+            self.assertEqual(expiry.expire_due_batch(), 1)
+            self.assertFalse(delivery.process(*original))
+            self.assertTrue(GroupMessage.query.one().deleted_for_everyone)
+            self.assertEqual(MessageDispatch.query.one().kind, "expiry")
+            with patch.object(delivery.repo, "cache_group_expiry", side_effect=ConnectionError):
+                self.assertFalse(delivery.process(*delivery.claim()[0]))
+            job = MessageDispatch.query.one()
+            self.assertIsNone(job.completed_at)
+            self.assertEqual(job.error_class, "ConnectionError")
+            job.available_at = datetime.utcnow() - timedelta(seconds=1)
+            self.db.session.commit()
+            self.assertTrue(delivery.process(*delivery.claim()[0]))
+            self.assertEqual(delivery.claim(), [])
+            self.assertEqual(expiry.expire_due_batch(), 0)
 
     def test_public_room_message_expiry_deletes_message_for_everyone(self):
         group_id = self._create_public_room()
@@ -1800,6 +1867,38 @@ class TestSocketMessageFlow(unittest.TestCase):
             )
         )
 
+    def test_remote_eviction_and_disconnect_require_live_matching_owner(self):
+        events = self.socket_events
+        self.fake_redis.sadd(events._presence_connections_key("alice"),
+                             "remote:valid", "remote:expired", "remote:wrong", "malformed")
+        self.fake_redis.setex(events._presence_connection_token_key("remote:valid"), 75, b"alice")
+        self.fake_redis.setex(events._presence_connection_token_key("remote:wrong"), 75, "bob")
+        with patch.object(self.socketio.server, "leave_room") as leave, \
+                patch.object(self.socketio.server, "disconnect") as disconnect:
+            self.assertEqual(events.evict_user_from_group_room("alice", 9, notify=False), 1)
+            events.disconnect_account_sockets("alice")
+            leave.assert_called_once_with("valid", "group_9", namespace="/")
+            disconnect.assert_called_once_with("valid", namespace="/")
+
+    def test_presence_refresh_restores_owners_and_local_fallback(self):
+        events = self.socket_events
+        events._register_user_sid("alice", "local")
+        events._refresh_local_presence_connections()
+        token = events._presence_connection_token("local")
+        self.assertEqual(self.fake_redis.get(events._presence_connection_token_key(token)), "alice")
+        self.assertTrue(events.is_user_online("alice"))
+        with patch.object(self.fake_redis, "smembers", side_effect=ConnectionError):
+            self.assertEqual(events._account_socket_ids("alice"), {"local"})
+
+    def test_saturated_presence_skips_broadcast_but_keeps_online_state(self):
+        with patch.object(self.socket_events._presence_broadcast_slots, "acquire", return_value=False), \
+                patch.object(self.socketio, "emit", wraps=self.socketio.emit) as emit:
+            bob = self._connect(self.bob_token)
+            self.assertTrue(self.socket_events.is_user_online("bob"))
+            bob.disconnect()
+            self.assertFalse(self.socket_events.is_user_online("bob"))
+            self.assertFalse(any(c.args[0] == "user_status" for c in emit.call_args_list))
+
     def test_presence_heartbeat_restores_expired_connection_token(self):
         alice = self._connect(self.alice_token)
         bob = self._connect(self.bob_token)
@@ -2254,3 +2353,1083 @@ class TestSocketMessageFlow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DurableMessagingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        TestSocketMessageFlow.setUpClass.__func__(cls)
+        cls.app.config["DURABLE_MESSAGING"] = True
+
+    @classmethod
+    def tearDownClass(cls):
+        TestSocketMessageFlow.tearDownClass.__func__(cls)
+
+    _connect = TestSocketMessageFlow._connect
+    _create_group = TestSocketMessageFlow._create_group
+    tearDown = TestSocketMessageFlow.tearDown
+
+    def setUp(self):
+        TestSocketMessageFlow.setUp(self)
+        from app.models.chat_message_model import MessageDispatch
+        with self.app.app_context():
+            MessageDispatch.query.delete()
+            self.db.session.commit()
+
+    def test_final_fanout_rechecks_visibility_after_provider_staging(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import (PrivateMessage, PrivateMessageUserDelete,
+            GroupMessage, GroupMessageUserDelete, GroupMessageRecipient)
+        gid = self._create_group()
+        with self.app.app_context(), patch.object(delivery, "_push") as push, \
+                patch.object(delivery.socketio, "emit") as emit:
+            for scope in ("private", "group"):
+                for action in ("local", "global", "delivered", "expired"):
+                    if scope == "private" and action == "expired":
+                        continue
+                    with self.subTest(scope=scope, action=action):
+                        if scope == "group":
+                            payload = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id=action)
+                            delivery.accept(payload)
+                        else:
+                            payload = delivery.repo.build_message_payload("alice", "cipher", "key", client_message_id=action)
+                            delivery.accept(payload, recipient="bob")
+                        def intervene(mid, timestamp, names):
+                            private = scope == "private"
+                            model = PrivateMessage if private else GroupMessage
+                            row = model.query.filter_by(message_id=mid).one()
+                            if action == "local":
+                                deletion = PrivateMessageUserDelete if private else GroupMessageUserDelete
+                                self.db.session.add(deletion(message_id=mid, username="bob",
+                                    **({} if private else {"group_id": gid})))
+                            elif action == "global":
+                                row.deleted_for_everyone = True
+                            elif action == "expired":
+                                row.expires_at = datetime.utcnow() - timedelta(seconds=1)
+                            else:
+                                target = row if private else GroupMessageRecipient.query.filter_by(message_id=mid).one()
+                                target.delivered_at = datetime.utcnow()
+                            return False
+                        emit.reset_mock()
+                        with patch.object(delivery.message_push, "stage", side_effect=intervene) as stage:
+                            self.assertEqual(delivery.drain(), 1)
+                            stage.assert_called_once()
+                        self.assertEqual(delivery.dispatch_health()["pending"], 0)
+                        self.assertFalse(any(c.args[0] in ("new_message", "new_group_message", "new_notification")
+                                             for c in emit.call_args_list))
+                        push.assert_not_called()
+
+    def test_durable_deletions_are_scoped_replayable_and_do_not_fake_delivery(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import GroupMessage, GroupMessageRecipient, PrivateMessageUserDelete
+        gid = self._create_group()
+        alice, bob = self._connect(self.alice_token), self._connect(self.bob_token)
+        with self.app.app_context():
+            group = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="op")
+            delivery.accept(group)
+            private = delivery.repo.build_message_payload("alice", "cipher", "key", client_message_id="op")
+            delivery.accept(private, recipient="bob")
+        bob.get_received()
+        body = dict(group_id=gid, message_id=group["message_id"])
+        bob.emit("delete_group_message", body)
+        error = next(e["args"][0] for e in bob.get_received() if e["name"] == "message_error")
+        self.assertEqual(error["code"], "delete_forbidden")
+        self.assertEqual(error["operation"], "delete_group_message")
+        self.assertEqual(error["message_id"], body["message_id"])
+        self.assertEqual(error["group_id"], gid)
+        alice.get_received()
+        with patch.object(self.socket_events.message_service, "queue_message_deletion_event",
+                          side_effect=ConnectionError):
+            for _ in range(2):
+                alice.emit("delete_group_message", body)
+                self.assertIn("group_message_delete_confirmed", [e["name"] for e in alice.get_received()])
+                bob.emit("delete_message_for_me", dict(chat_id="alice", message_id=private["message_id"]))
+                self.assertIn("message_delete_for_me_confirmed", [e["name"] for e in bob.get_received()])
+        with self.app.app_context():
+            self.assertTrue(GroupMessage.query.filter_by(message_id=body["message_id"]).one().deleted_for_everyone)
+            self.assertIsNone(GroupMessageRecipient.query.filter_by(message_id=body["message_id"]).one().delivered_at)
+            self.assertEqual(PrivateMessageUserDelete.query.filter_by(message_id=private["message_id"]).count(), 1)
+
+    def test_story_mention_joins_outer_transaction_and_reply_reuses_operation(self):
+        from types import SimpleNamespace
+        from app.models.chat_message_model import MessageDispatch, PrivateMessage
+        from app.models.user_model import User
+        from app.services import story_service
+        with self.app.app_context():
+            sender = User.query.filter_by(username="alice").one()
+            recipient = User.query.filter_by(username="bob").one()
+            story = SimpleNamespace(id=12, media_type="image", media_url="/fixture")
+            params = dict(sender=sender, recipient=recipient, story=story)
+            story_service._send_story_mention_dm(**params)
+            self.assertEqual(MessageDispatch.query.count(), 1)
+            self.db.session.rollback()
+            self.assertEqual(MessageDispatch.query.count(), 0)
+            self.assertEqual(PrivateMessage.query.count(), 0)
+            story_service._send_story_mention_dm(**params)
+            self.db.session.commit()
+            from app.models.story_model import Story
+            from app.models.follow_model import Follow
+            params["story"] = Story(id=story.id, user_id=recipient.id, media_type=story.media_type,
+                                    media_url=story.media_url, expires_at=datetime.utcnow() + timedelta(days=1))
+            self.db.session.add_all([params["story"], Follow(follower_id=sender.id, following_id=recipient.id)])
+            self.db.session.commit()
+            first, created = story_service._send_story_reply_dm(**params, reply_text="reply", operation_id="same")
+            self.assertTrue(created)
+            again, created = story_service._send_story_reply_dm(**params, reply_text="reply", operation_id="same")
+            self.assertFalse(created)
+            self.assertEqual(first["message_id"], again["message_id"])
+            self.assertEqual(MessageDispatch.query.count(), 2)
+            self.assertEqual(PrivateMessage.query.count(), 2)
+
+    def test_private_acceptance_rechecks_identity_blocks_and_duplicate_owner(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import PrivateMessage, MessageDispatch
+        from app.models.user_model import User
+        from app.models.block_model import Block
+        with self.app.app_context():
+            alice = User.query.filter_by(username="alice").one()
+            bob = User.query.filter_by(username="bob").one()
+            original = alice.created_at
+            payload = delivery.repo.build_message_payload("alice", "cipher", "key", client_message_id="repeat")
+            with self.assertRaises(PermissionError):
+                delivery.accept(payload, recipient="bob", sender_incarnation="retired")
+            with self.assertRaises(ValueError):
+                delivery.accept(payload, recipient="bob", recipient_incarnation="retired")
+            accepted, created = delivery.accept(payload, recipient="bob", sender_incarnation=original.isoformat())
+            self.assertTrue(created)
+            block = Block(blocker_id=bob.id, blocked_id=alice.id)
+            self.db.session.add(block)
+            self.db.session.commit()
+            try:
+                retry, created = delivery.accept(payload, recipient="bob", sender_key="outdated")
+                self.assertFalse(created)
+                self.assertEqual(accepted["message_id"], retry["message_id"])
+                with self.assertRaises(PermissionError):
+                    delivery.accept(dict(payload, client_message_id="different"), recipient="bob")
+                alice.created_at = datetime.utcnow() + timedelta(seconds=1)
+                self.db.session.commit()
+                with self.assertRaises(PermissionError):
+                    delivery.accept(payload, recipient="bob")
+                self.assertEqual(PrivateMessage.query.count(), 1)
+                self.assertEqual(MessageDispatch.query.count(), 1)
+            finally:
+                alice.created_at = original
+                self.db.session.delete(block)
+                self.db.session.commit()
+
+    def test_recipient_rotation_rejects_stale_wire_but_reconciles_committed_retry(self):
+        from app.models.chat_message_model import PrivateMessage, MessageDispatch
+        from app.models.user_model import User
+        alice = self._connect(self.alice_token)
+        alice.get_received()
+        with self.app.app_context():
+            users = {u.username: u.public_key for u in User.query.all()}
+        body = dict(to="bob", message="cipher", encrypted_key="wrapped", client_message_id="rotate",
+                    sender_public_key=users["alice"], recipient_public_key=users["carol"])
+        alice.emit("send_message", body)
+        error, = [e["args"][0] for e in alice.get_received() if e["name"] == "message_error"]
+        self.assertEqual((error["code"], error["to"], error["client_message_id"]),
+                         ("stale_recipient_key", "bob", "rotate"))
+        with self.app.app_context():
+            self.assertEqual(PrivateMessage.query.count(), 0)
+            self.assertEqual(MessageDispatch.query.count(), 0)
+        body["recipient_public_key"] = users["bob"]
+        alice.emit("send_message", body)
+        ack, = [e["args"][0] for e in alice.get_received() if e["name"] == "message_sent"]
+        # Simulate the original wire arriving after a new key was registered.
+        body["recipient_public_key"] = users["carol"]
+        alice.emit("send_message", body)
+        retry, = [e["args"][0] for e in alice.get_received() if e["name"] == "message_sent"]
+        self.assertEqual(ack["message_id"], retry["message_id"])
+        with self.app.app_context():
+            self.assertEqual(PrivateMessage.query.count(), 1)
+            self.assertEqual(MessageDispatch.query.count(), 1)
+
+    def _room(self, name):
+        from app.services.policy_service import messaging_room
+        from app.models.user_model import User
+        room = messaging_room(User.query.filter_by(username=name).one())
+        self.assertGreater(len(room), 80)
+        return room
+
+    def _replace_bob(self):
+        from app.models.user_model import User
+        stale = self._connect(self.bob_token)
+        with self.app.app_context():
+            bob = User.query.filter_by(username="bob").one()
+            original = bob.created_at
+            bob.created_at = datetime.utcnow()
+            self.db.session.commit()
+            def restore():
+                with self.app.app_context():
+                    User.query.filter_by(username="bob").update({"created_at": original})
+                    self.db.session.commit()
+            self.addCleanup(restore)
+            token = self.auth_service.login("bob", "pass123")["access_token"]
+        return stale, self._connect(token)
+
+    def test_rollback_inboxes_and_history_exclude_previous_lifetimes(self):
+        from app.services import durable_messaging as delivery
+        from app.models.user_model import User
+        from app.models.chat_message_model import PrivateMessage, GroupMessage, GroupMessageRecipient
+        repo = delivery.repo
+        gid = self._create_group()
+        with self.app.app_context():
+            private = repo.build_message_payload("alice", "cipher", "key", client_message_id="before")
+            delivery.accept(private, recipient="bob")
+            group = repo.build_group_message_payload("alice", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="before")
+            delivery.accept(group)
+            bob = User.query.filter_by(username="bob").one()
+            original = bob.created_at
+            with patch.dict(self.app.config, DURABLE_MESSAGING=False):
+                try:
+                    bob.created_at = datetime.utcnow() + timedelta(seconds=1)
+                    self.db.session.commit()
+                    self.assertEqual(repo.get_pending_count("bob"), 0)
+                    self.assertEqual(repo.get_private_unread_summary("bob"), {})
+                    self.assertEqual(repo.peek_messages_batch("bob"), [])
+                    self.assertEqual(repo.get_private_message_history("alice", "bob")["messages"], [])
+                    self.assertEqual(repo.get_group_pending_count("bob", gid), 0)
+                    self.assertEqual(repo.peek_group_messages_for_user("bob", gid), [])
+                    self.assertEqual(repo.get_group_message_history(gid, "bob")["messages"], [])
+                finally:
+                    bob.created_at = original
+                    self.db.session.commit()
+                self.assertEqual(repo.get_pending_count("bob"), 1)
+                self.assertEqual(repo.get_group_pending_count("bob", gid), 1)
+                PrivateMessage.query.one().delivered_at = datetime.utcnow()
+                GroupMessageRecipient.query.one().delivered_at = datetime.utcnow()
+                self.db.session.commit()
+                for hydrate, payload in ((lambda: repo._hydrate_private_pending_from_redis("bob"), private),
+                                         (lambda: repo._hydrate_group_pending_from_redis("bob", gid), group)):
+                    with patch.object(repo, "_ordered_messages_from_index", return_value=[
+                            dict(payload, message="stale"), dict(payload, message_id="unknown", timestamp="invalid")]):
+                        hydrate()
+                self.assertTrue(PrivateMessage.query.one().encrypted_message == "cipher")
+                self.assertTrue(GroupMessage.query.one().encrypted_message == "cipher")
+
+    def test_legacy_offline_lists_stay_isolated_after_deletion(self):
+        from app.services import policy_service, durable_messaging as delivery
+        from app.models.policy_model import DeletedAccount
+        with self.app.app_context():
+            digest = policy_service.account_digest("bob")
+            self.db.session.add(DeletedAccount(account_digest=digest, revoked_through=1))
+            self.db.session.commit()
+            try:
+                delivery.repo.queue_message_deletion_event("bob", "message_seen", {"message_id": "unverified"})
+                delivery.repo.queue_message_deletion_event(self._room("bob"), "message_seen", {"message_id": "verified"})
+                current = self._connect(self.bob_token)
+                self.assertEqual([e["args"][0]["message_id"] for e in current.get_received()
+                                  if e["name"] == "message_seen"], ["verified"])
+                self.assertEqual(self.fake_redis.llen("message_delete_events:bob"), 1)
+            finally:
+                DeletedAccount.query.filter_by(account_digest=digest).delete()
+                self.db.session.commit()
+
+    def test_unflagged_receipts_reactions_and_deletions_use_account_rooms(self):
+        gid = self._create_group()
+        stale, current = self._replace_bob()
+        alice = self._connect(self.alice_token)
+        with patch.dict(self.app.config, DURABLE_MESSAGING=False):
+            current.emit("send_message", dict(to="alice", message="cipher", encrypted_key="k",
+                         client_message_id="rollback-private"))
+            current.emit("send_group_message", dict(group_id=gid, message="cipher",
+                         encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="rollback-group"))
+            ids = {e["name"]: e["args"][0]["message_id"] for e in current.get_received()
+                   if e["name"] in ("message_sent", "group_message_sent")}
+            private, group = ids["message_sent"], ids["group_message_sent"]
+            stale.get_received()
+            alice.emit("ack_messages", dict(chat_id="bob", message_ids=[private]))
+            alice.emit("mark_read_messages", dict(chat_id="bob", message_ids=[private]))
+            alice.emit("mark_read_group_messages", dict(group_id=gid, message_ids=[group]))
+            for mid in (private, group):
+                alice.emit("react_to_message", dict(message_id=mid, emoji="👍"))
+            current.emit("delete_message", dict(chat_id="alice", message_id=private))
+            current.emit("delete_group_message", dict(group_id=gid, message_id=group))
+            self.assertEqual([e["name"] for e in stale.get_received()], [])
+            self.assertCountEqual([e["name"] for e in current.get_received()], [
+                "message_delivered", "message_seen", "group_message_delivered", "group_message_seen",
+                "message_reaction_updated", "message_reaction_updated", "message_deleted",
+                "group_message_deleted", "message_delete_confirmed", "group_message_delete_confirmed"])
+            self.assertEqual(self.fake_redis.llen("message_delete_events:bob"), 0)
+
+    def test_rollback_new_sends_exclude_retired_same_name_sockets(self):
+        with patch.dict(self.app.config, DURABLE_MESSAGING=False):
+            gid = self._create_group()
+            stale, current = self._replace_bob()
+            alice = self._connect(self.alice_token)
+            for client in (stale, current, alice):
+                client.get_received()
+            alice.emit("send_message", dict(to="bob", message="cipher", encrypted_key="k",
+                       client_message_id="rollback-private"))
+            alice.emit("send_group_message", dict(group_id=gid, message="cipher",
+                       encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="rollback-group"))
+            protected = {"new_message", "contacts_updated", "new_group_message", "new_notification"}
+            self.assertTrue(stale.is_connected())
+            self.assertFalse([e for e in stale.get_received() if e["name"] in protected])
+            self.assertCountEqual([e["name"] for e in current.get_received() if e["name"] in protected], protected)
+
+    def test_realtime_isolates_simultaneous_incarnations_even_during_drain(self):
+        from app.services import durable_messaging as delivery
+        stale, current = self._replace_bob()
+        gid = self._create_group()
+        for client in (stale, current):
+            client.get_received()
+        with self.app.app_context():
+            private, _ = self.message_service.send_message_with_status(
+                "alice", "bob", "body", "key", client_message_id="private")
+            group = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="group")
+            delivery.accept(group)
+            with patch.dict(self.app.config, DURABLE_MESSAGING=False):
+                self.assertEqual(delivery.drain(), 2)
+                self.assertEqual(delivery.dispatch_health()["pending"], 0)
+        self.assertTrue(stale.is_connected())
+        self.assertEqual([e["name"] for e in stale.get_received()], [])
+        events = current.get_received()
+        self.assertCountEqual([e["name"] for e in events],
+            ["new_message", "new_group_message", "new_notification", "contacts_updated"])
+        for event in events:
+            if event["name"] != "contacts_updated":
+                expected = private if event["name"] == "new_message" else group
+                self.assertEqual(event["args"][0]["message_id"], expected["message_id"])
+
+    def test_retired_socket_cannot_fetch_pending_group_via_legacy_join(self):
+        from app.services import durable_messaging as delivery
+        stale, current = self._replace_bob()
+        gid = self._create_group()
+        with self.app.app_context():
+            group = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="group")
+            delivery.accept(group)
+        stale.get_received()
+        current.get_received()
+        stale.emit("join_group", dict(group_id=gid))
+        error, = stale.get_received()
+        self.assertEqual(error["args"][0]["code"], "account_unavailable")
+        current.emit("join_group", dict(group_id=gid))
+        self.assertIn("pending_group_messages", [event["name"] for event in current.get_received()])
+
+    def test_legacy_receipts_respect_sender_incarnation_scope_and_replay(self):
+        from app.services import durable_messaging as delivery
+        stale, current = self._replace_bob()
+        alice = self._connect(self.alice_token)
+        gid = self._create_group()
+        with self.app.app_context():
+            private, _ = self.message_service.send_message_with_status(
+                "bob", "alice", "body", "key", client_message_id="private")
+            group = delivery.repo.build_group_message_payload("bob", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="group")
+            delivery.accept(group)
+        ids = [private["message_id"], group["message_id"]]
+        for client in (stale, current, alice):
+            client.get_received()
+        for _ in range(2):
+            alice.emit("ack_messages", dict(chat_id="bob", message_ids=ids))
+            alice.emit("mark_read_messages", dict(chat_id="bob", message_ids=ids))
+            alice.emit("mark_read_group_messages", dict(group_id=gid, message_ids=ids))
+        self.assertEqual(stale.get_received(), [])
+        events = current.get_received()
+        self.assertCountEqual([e["name"] for e in events], [
+            "message_delivered", "message_seen", "group_message_delivered", "group_message_seen"])
+        for event in events:
+            self.assertEqual(event["args"][0]["message_id"], ids[int(event["name"].startswith("group_"))])
+        confirmations = [e["args"][0]["marked"] for e in alice.get_received() if e["name"] == "group_read_confirmed"]
+        self.assertEqual(confirmations, [1, 0])
+
+    def test_reactions_do_not_follow_a_reused_username(self):
+        from app.services import durable_messaging as delivery
+        from app.models.user_model import User
+        from app.models.chat_message_model import MessageReaction
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        with self.app.app_context():
+            row, _ = self.message_service.send_message_with_status(
+                "alice", "bob", "body", "key", client_message_id="op")
+            mid = row["message_id"]
+            bob.emit("react_to_message", dict(message_id=mid, emoji="👍"))
+            alice.get_received()
+            self.assertEqual(len(delivery.repo.get_message_reactions(mid)), 1)
+            peer = User.query.filter_by(username="bob").one()
+            original = peer.created_at
+            try:
+                peer.created_at = datetime.utcnow() + timedelta(seconds=1)
+                self.db.session.commit()
+                self.assertEqual(delivery.repo.get_message_reactions_bulk([mid]), {mid: []})
+                self.assertEqual(delivery.repo.get_message_reactions(mid), [])
+                alice.emit("react_to_message", dict(message_id=mid, emoji="👍"))
+                self.assertIn("message_error", [e["name"] for e in alice.get_received()])
+                self.assertEqual(MessageReaction.query.filter_by(message_id=mid).count(), 1)
+            finally:
+                peer.created_at = original
+                self.db.session.commit()
+            self.assertEqual(len(delivery.repo.get_message_reactions(mid)), 1)
+
+    def test_receipts_reactions_and_tombstones_only_reach_current_sender(self):
+        from app.services import durable_messaging as delivery
+        stale, current = self._replace_bob()
+        alice = self._connect(self.alice_token)
+        gid = self._create_group()
+        with self.app.app_context():
+            private, _ = self.message_service.send_message_with_status(
+                "bob", "alice", "body", "key", client_message_id="private")
+            group = delivery.repo.build_group_message_payload("bob", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="group")
+            delivery.accept(group)
+        ids = [private["message_id"], group["message_id"]]
+        for client in (stale, current, alice):
+            client.get_received()
+        alice.emit("receipts_v2", dict(read=True, message_ids=ids))
+        for mid in ids:
+            alice.emit("react_to_message", dict(message_id=mid, emoji="👍"))
+        current.emit("delete_message", dict(chat_id="alice", message_id=ids[0]))
+        current.emit("delete_group_message", dict(group_id=gid, message_id=ids[1]))
+        self.assertEqual([e["name"] for e in stale.get_received()], [])
+        events = current.get_received()
+        self.assertCountEqual([e["name"] for e in events], [
+            "seen_messages_status", "group_seen_messages_status",
+            "message_reaction_updated", "message_reaction_updated",
+            "message_deleted", "group_message_deleted",
+            "message_delete_confirmed", "group_message_delete_confirmed"])
+        with self.app.app_context():
+            self.assertEqual(delivery.repo.pop_message_deletion_events("bob"), [])
+            self.assertCountEqual([event["payload"]["message_id"] for event in
+                delivery.repo.pop_message_deletion_events(self._room("bob"))], ids)
+
+    def test_contact_delta_excludes_unrequested_and_replaced_accounts_without_redis_history(self):
+        from app.services import contact_service, durable_messaging as delivery
+        from app.models.user_model import User
+        with self.app.app_context(), patch.object(contact_service, "get_users_online_status", return_value={}), \
+                patch.object(contact_service.notification_service, "get_unread_summary_map", side_effect=AssertionError), \
+                patch.object(delivery.repo, "get_contact_timestamp_scores", side_effect=AssertionError):
+            for sender in ("alice", "carol"):
+                self.message_service.send_message_with_status(sender, "bob", "body", "key", client_message_id=sender)
+            summary = delivery.repo.get_private_unread_summary("bob", contacts=["alice"])
+            self.assertEqual(list(summary), ["alice"])
+            contact, = contact_service.get_contacts_delta("bob", ["alice", "alice", "missing"])["contacts"]
+            self.assertEqual(contact["username"], "alice")
+            self.assertTrue(contact["has_message"])
+            peer = User.query.filter_by(username="alice").one()
+            original = peer.created_at
+            try:
+                peer.created_at = datetime.utcnow() + timedelta(seconds=1)
+                self.db.session.commit()
+                self.assertEqual(contact_service.get_contacts_delta("bob", ["alice"])["contacts"], [])
+            finally:
+                peer.created_at = original
+                self.db.session.commit()
+
+    def test_batch_coalesces_contact_updates_without_coalescing_messages(self):
+        from app.services import durable_messaging as delivery
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish:
+            for index in range(4):
+                sender, recipient = ("alice", "bob") if index < 3 else ("bob", "alice")
+                last, _ = self.message_service.send_message_with_status(
+                    sender, recipient, "body", "key", client_message_id=f"op-{index}")
+            self.assertEqual(delivery.drain(), 4)
+            self.assertEqual(sum(call.args[0] == "new_message" for call in publish.call_args_list), 4)
+            updates = [call for call in publish.call_args_list if call.args[0] == "contacts_updated"]
+            self.assertEqual(len(updates), 2)
+            self.assertEqual({call.kwargs["room"]: call.args[1]["unread_count"] for call in updates},
+                             {self._room("bob"): 3, self._room("alice"): 1})
+            self.assertTrue(all(call.args[1]["timestamp"] == last["timestamp"] for call in updates))
+
+    def test_typing_is_debounced_before_membership_work(self):
+        from app.repositories import group_repository
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        bob.get_received()
+        with patch.object(group_repository, "is_member", wraps=group_repository.is_member) as member:
+            for _ in range(20):
+                alice.emit("group_typing", {"group_id": gid, "is_typing": True})
+            alice.emit("group_typing", {"group_id": gid, "is_typing": False})
+            self.assertEqual(member.call_count, 2)
+        events = [e["args"][0]["is_typing"] for e in bob.get_received() if e["name"] == "group_typing"]
+        self.assertEqual(events, [True, False])
+
+    def test_lost_ack_and_abandoned_lease(self):
+        from app.models.chat_message_model import MessageDispatch, PrivateMessage
+        from app.services import durable_messaging as delivery
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        bob.get_received()
+        payload = dict(to="bob", message="cipher", encrypted_key="bob_key",
+                       sender_encrypted_key="alice_key", client_message_id="op")
+        mids = []
+        for _ in range(2):
+            alice.emit("send_message", payload)
+            mids += [e["args"][0]["message_id"] for e in alice.get_received() if e["name"] == "message_sent"]
+        self.assertEqual(len(mids), 2)
+        self.assertEqual(mids[0], mids[1])
+        self.assertFalse(any(e["name"] == "new_message" for e in bob.get_received()))
+        with self.app.app_context():
+            self.assertEqual(PrivateMessage.query.count(), 1)
+            self.assertEqual(MessageDispatch.query.count(), 1)
+            stale, = delivery.claim(seconds=-1)
+            current, = delivery.claim()
+            self.assertFalse(delivery.process(*stale))
+            self.assertTrue(delivery.process(*current))
+            self.assertEqual(delivery.claim(), [])
+        event, = [e["args"][0] for e in bob.get_received() if e["name"] == "new_message"]
+        self.assertNotIn("sender_encrypted_key", event)
+        bob.emit("sync_private_chat_read_state", {"chat_id": "alice"})
+        with self.app.app_context():
+            self.assertIsNone(PrivateMessage.query.one().delivered_at)
+        bob.emit("ack_messages", dict(chat_id="alice", message_ids=[mids[0]]))
+        with self.app.app_context():
+            row = PrivateMessage.query.one()
+            self.assertIsNotNone(row.delivered_at)
+            self.assertIsNone(row.seen_at)
+            self.assertEqual(delivery.repo.get_private_unread_summary("bob")["alice"]["count"], 1)
+
+    def test_dispatch_insert_failure_rolls_back_message(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import PrivateMessage, MessageDispatch
+        from sqlalchemy import event
+        def fail(*args):
+            raise RuntimeError("injected")
+        with self.app.app_context():
+            event.listen(MessageDispatch, "before_insert", fail)
+            try:
+                with self.assertRaises(RuntimeError):
+                    self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="op")
+            finally:
+                event.remove(MessageDispatch, "before_insert", fail)
+            self.assertEqual(PrivateMessage.query.count(), 0)
+            self.assertEqual(delivery.claim(), [])
+
+    def test_sync_pressure_preserves_cursor_and_does_not_block_acceptance(self):
+        from app import socket_events
+        from app.services import message_sync
+        from sqlalchemy.exc import TimeoutError as PoolTimeout
+        bob = self._connect(self.bob_token)
+        bob.get_received()
+        def error():
+            bob.emit("sync_v2", {"cursor": "saved"})
+            event, = bob.get_received()
+            return event["name"], event["args"][0]["code"]
+        with patch.dict(self.app.config, MESSAGING_SYNC_V2=True, MESSAGING_SYNC_CONCURRENCY=1), \
+                patch.object(socket_events, "_sync_active", {"occupied"}), \
+                patch.object(message_sync, "page") as page:
+            self.assertEqual(error(), ("sync_error_v2", "busy"))
+            page.assert_not_called()
+            bob.emit("send_message", dict(to="alice", message="cipher", encrypted_key="key",
+                                          client_message_id="during-sync"))
+            self.assertIn("message_sent", [e["name"] for e in bob.get_received()])
+            socket_events._sync_active.clear()
+            for failure, expected in ((PoolTimeout(), ("sync_error_v2", "busy")),
+                                      (message_sync.SyncAccountUnavailable(), ("message_error", "account_unavailable"))):
+                page.side_effect = failure
+                self.assertEqual(error(), expected)
+                self.assertFalse(socket_events._sync_active)
+            page.side_effect = None
+            page.return_value = dict(cursor="next", changes=[], has_more=False, version=2)
+            bob.emit("sync_v2", {"cursor": "saved"})
+            event, = bob.get_received()
+            self.assertEqual(event["name"], "changes_v2")
+            self.assertEqual(event["args"][0]["previous"], "saved")
+
+    def test_cursor_receipts_are_scoped_and_do_not_rebroadcast_pending_pages(self):
+        from app.models.chat_message_model import PrivateMessage
+        from app.services import message_service
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        bob.get_received()
+        alice.emit("send_message", dict(to="bob", message="cipher", encrypted_key="key",
+                                        client_message_id="receipt-op"))
+        mid, = [e["args"][0]["message_id"] for e in alice.get_received() if e["name"] == "message_sent"]
+        with patch.dict(self.app.config, MESSAGING_SYNC_V2=True), patch.object(
+            message_service, "peek_messages_batch"
+        ) as pending:
+            for read in (False, True, False):
+                bob.emit("receipts_v2", dict(read=read, message_ids=[mid], sync_v2=True))
+                reply, = [e["args"][0] for e in bob.get_received() if e["name"] == "receipts_confirmed_v2"]
+                self.assertEqual(reply, dict(read=read, message_ids=[mid], username="bob"))
+            pending.assert_not_called()
+            bob.emit("sync_v2", {"cursor": "expired"})
+            error, = [e["args"][0] for e in bob.get_received() if e["name"] == "sync_error_v2"]
+            self.assertEqual(error, dict(code="invalid_cursor", previous="expired", username="bob"))
+        with self.app.app_context():
+            self.assertIsNotNone(PrivateMessage.query.one().seen_at)
+
+    def test_group_rotation_revalidates_current_keys_without_persisting_comparison_map(self):
+        from app.models.chat_message_model import GroupMessage, MessageDispatch
+        from app.models.user_model import User
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        alice.get_received()
+        with self.app.app_context():
+            keys = {u.username: u.public_key for u in User.query.filter(User.username.in_(["alice", "bob"]))}
+        body = dict(group_id=gid, message="cipher", client_message_id="rotate-group",
+                    encrypted_keys={"alice": "a", "bob": "b"}, sender_public_key=keys["alice"],
+                    member_public_keys=dict(keys, bob="retired"))
+        alice.emit("send_group_message", body)
+        error, = [e["args"][0] for e in alice.get_received() if e["name"] == "message_error"]
+        self.assertEqual(error["code"], "group_keys_changed")
+        with self.app.app_context():
+            self.assertEqual(GroupMessage.query.count(), 0)
+            self.assertEqual(MessageDispatch.query.count(), 0)
+        body["member_public_keys"] = keys
+        alice.emit("send_group_message", body)
+        ack, = [e["args"][0] for e in alice.get_received() if e["name"] == "group_message_sent"]
+        body["sender_public_key"] = "retired"
+        alice.emit("send_group_message", body)
+        replay, = [e["args"][0] for e in alice.get_received() if e["name"] == "group_message_sent"]
+        self.assertEqual(ack["message_id"], replay["message_id"])
+        with self.app.app_context():
+            self.assertEqual(MessageDispatch.query.count(), 1)
+            self.assertNotIn(keys["bob"], GroupMessage.query.one().encrypted_keys_json)
+
+    def test_incomplete_group_keys_roll_back_and_allow_same_id_retry(self):
+        from app.models.chat_message_model import GroupMessage, GroupMessageRecipient, MessageDispatch
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        data = dict(group_id=gid, message="cipher", client_message_id="refresh-keys",
+                    encrypted_keys={"alice": "a"})
+        alice.emit("send_group_message", data)
+        error, = [e["args"][0] for e in alice.get_received() if e["name"] == "message_error"]
+        self.assertEqual((error["code"], error["group_id"], error["client_message_id"]),
+                         ("group_keys_changed", gid, "refresh-keys"))
+        with self.app.app_context():
+            self.assertEqual(GroupMessage.query.count(), 0)
+            self.assertEqual(MessageDispatch.query.count(), 0)
+        data["encrypted_keys"]["bob"] = "b"
+        alice.emit("send_group_message", data)
+        with self.app.app_context():
+            self.assertEqual(GroupMessageRecipient.query.one().encrypted_key, "b")
+            self.assertEqual(MessageDispatch.query.count(), 1)
+
+    def test_invalid_attachment_is_correlated(self):
+        alice = self._connect(self.alice_token)
+        alice.emit("send_message", dict(to="bob", attachment="invalid", client_message_id="bad"))
+        error, = [e["args"][0] for e in alice.get_received() if e["name"] == "message_error"]
+        self.assertEqual((error["code"], error["to"], error["client_message_id"]),
+                         ("invalid_attachment_payload", "bob", "bad"))
+
+    def test_dispatch_retries_missing_group_key_and_recovers_from_scoped_record(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import GroupMessageRecipient, GroupMessageKeyRecipient, MessageDispatch
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        alice.emit("send_group_message", dict(group_id=gid, message="cipher",
+                   encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="key-repair"))
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish:
+            GroupMessageRecipient.query.one().encrypted_key = None
+            record = GroupMessageKeyRecipient.query.filter_by(recipient_username="bob").one()
+            record.encrypted_key = ""
+            self.db.session.commit()
+            self.assertEqual(delivery.drain(), 1)
+            publish.assert_not_called()
+            job = MessageDispatch.query.one()
+            self.assertIsNone(job.completed_at)
+            self.assertEqual(job.error_class, "IncompleteAudience")
+            record.encrypted_key = "restored"
+            self.db.session.commit()
+            self.assertTrue(delivery.retry_failed(job.id))
+            self.assertEqual(delivery.drain(), 1)
+            self.assertEqual(delivery.dispatch_health()["pending"], 0)
+            sent, = [call for call in publish.call_args_list if call.args[0] == "new_group_message"]
+            self.assertEqual(sent.kwargs["room"], self._room("bob"))
+            self.assertEqual(sent.args[1]["encrypted_keys"], {"bob": "restored"})
+
+    def test_group_revalidates_membership_and_keeps_one_recipient(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import GroupMessageRecipient
+        from app.models.group_model import GroupMember
+        from app.models.user_model import User
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        for _ in range(2):
+            alice.emit("send_group_message", dict(group_id=gid, message="cipher",
+                       encrypted_keys={"alice":"a", "bob":"b"}, client_message_id="group-op"))
+        with self.app.app_context():
+            self.assertEqual(GroupMessageRecipient.query.one().encrypted_key, "b")
+            user = User.query.filter_by(username="bob").one()
+            GroupMember.query.filter_by(user_id=user.id, group_id=gid).delete()
+            self.db.session.commit()
+            self.assertEqual(delivery.drain(), 1)
+        self.assertFalse(any(e["name"] == "new_group_message" for e in bob.get_received()))
+
+    def test_legacy_upgrade_requires_verified_refresh_postdating_account(self):
+        from flask_jwt_extended import create_refresh_token, decode_token
+        from app.models.user_model import User
+        with self.app.app_context():
+            user = User.query.filter_by(username="bob").one()
+            original = user.created_at
+            try:
+                user.created_at = datetime.utcnow() - timedelta(days=1)
+                self.db.session.commit()
+                legacy = create_refresh_token(identity="bob")
+                def refresh(token):
+                    response = self.app.test_client().post("/api/auth/refresh", headers={
+                        "Authorization": "Bearer " + token})
+                    self.assertEqual(response.status_code, 200)
+                    return decode_token(response.json["access_token"])
+                self.assertEqual(refresh(legacy)["messaging_upgrade_from"], decode_token(legacy)["jti"])
+                claimed = self.auth_service.login("bob", "pass123")["refresh_token"]
+                self.assertNotIn("messaging_upgrade_from", refresh(claimed))
+                user.created_at = datetime.utcnow() + timedelta(seconds=1)
+                self.db.session.commit()
+                response = self.app.test_client().post("/api/auth/refresh", headers={
+                    "Authorization": "Bearer " + legacy})
+                self.assertEqual(response.status_code, 401)
+            finally:
+                user.created_at = original
+                self.db.session.commit()
+
+    def test_account_partition_survives_refresh_but_retired_tokens_cannot_reconnect(self):
+        from flask_jwt_extended import decode_token
+        from app.models.user_model import User
+        from app.services import policy_service
+        with self.app.app_context():
+            tokens = self.auth_service.login("bob", "pass123")
+            old = decode_token(tokens["access_token"])["messaging_account"]
+            renewed = self.auth_service.refresh_access_token("bob")
+            self.assertEqual(old, decode_token(renewed["access_token"])["messaging_account"])
+            self.assertEqual(old, decode_token(tokens["refresh_token"])["messaging_account"])
+            user = User.query.filter_by(username="bob").one()
+            original = user.created_at
+            user.created_at = original + timedelta(microseconds=1)
+            self.db.session.commit()
+            try:
+                self.assertNotEqual(old, policy_service.messaging_account(user))
+                for token in tokens.values():
+                    self.assertTrue(policy_service.token_revoked(decode_token(token)))
+                client = self.socketio.test_client(self.app, auth={"token": tokens["access_token"]})
+                self.assertFalse(client.is_connected())
+                response = self.app.test_client().post("/api/auth/refresh", headers={
+                    "Authorization": "Bearer " + tokens["refresh_token"]})
+                self.assertEqual(response.status_code, 401)
+            finally:
+                user.created_at = original
+                self.db.session.commit()
+        self.assertFalse(self.socketio.test_client(self.app, auth={"token": tokens["refresh_token"]}).is_connected())
+
+    def test_reused_name_cannot_receive_or_acknowledge_previous_account_history(self):
+        from app.services import durable_messaging as delivery
+        from app.models.user_model import User
+        with self.app.app_context():
+            data, _ = self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="op")
+            bob = User.query.filter_by(username="bob").one()
+            original = bob.created_at
+            bob.created_at = datetime.utcnow() + timedelta(seconds=1)
+            self.db.session.commit()
+            self.assertEqual(delivery.repo.peek_messages_batch("bob"), [])
+            self.assertEqual(delivery.repo.get_private_unread_summary("bob"), {})
+            self.assertEqual(delivery.repo.get_private_message_history("bob", "alice")["messages"], [])
+            self.assertEqual(delivery.receipts("bob", [data["message_id"]], True), [])
+            with patch.object(delivery.socketio, "emit") as publish:
+                self.assertEqual(delivery.drain(), 1)
+                publish.assert_not_called()
+            bob.created_at = original
+            self.db.session.commit()
+            self.assertEqual(len(delivery.repo.peek_messages_batch("bob")), 1)
+
+    def test_canonical_web_push_excludes_predecessor_subscriptions_and_retired_jobs(self):
+        import time
+        from app.services import web_push_service
+        from app.routes.web_session import WebSession, WebPushSubscription, SESSION_SECONDS
+        from app.models.user_model import User
+        with self.app.app_context(), patch.object(web_push_service, "_sender_config", return_value=("fixture", "fixture")), \
+                patch.object(web_push_service, "_send") as send:
+            user = User.query.filter_by(username="bob").one()
+            original = user.created_at
+            try:
+                user.created_at = datetime.utcnow() - timedelta(seconds=10)
+                for name, age in [("stale", 20), ("current", 2)]:
+                    self.db.session.add(WebSession(digest=name, username="bob",
+                        expires_at=int(time.time()) + SESSION_SECONDS - age))
+                    self.db.session.add(WebPushSubscription(session_digest=name, endpoint_digest=name,
+                        endpoint="fixture", p256dh="fixture", auth="fixture"))
+                self.db.session.commit()
+                row, _ = self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="op")
+                notification = dict(kind="private", account="bob", sender="alice", eventId=row["message_id"])
+                task = dict(notification=notification, expires_at=int(time.time()) + 60, canonical=True)
+                web_push_service.process_notification_task(task)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0].session_digest, "current")
+                self.assertEqual(send.call_args.args[1], notification)
+                user.created_at = datetime.utcnow() + timedelta(seconds=1)
+                self.db.session.commit()
+                web_push_service.process_notification_task(task)
+                send.assert_called_once()
+            finally:
+                user.created_at = original
+                WebPushSubscription.query.filter(WebPushSubscription.session_digest.in_(["current", "stale"])).delete()
+                WebSession.query.filter(WebSession.digest.in_(["current", "stale"])).delete()
+                self.db.session.commit()
+
+    def test_private_provider_work_rechecks_sender_after_staging(self):
+        from app.services import durable_messaging as delivery, message_push, web_push_service, apns_service
+        from app.models.user_model import User
+        with self.app.app_context(), patch.dict(self.app.config, MESSAGING_DURABLE_PUSH=True), \
+                patch.object(apns_service, "_configuration", return_value=None), \
+                patch.object(web_push_service, "_sender_config", return_value=True), \
+                patch.object(web_push_service, "process_notification_task") as provider:
+            data, _ = self.message_service.send_message_with_status(
+                "alice", "bob", "body", "key", client_message_id="op")
+            self.assertEqual(delivery.drain(), 1)
+            sender = User.query.filter_by(username="alice").one()
+            original = sender.created_at
+            try:
+                sender.created_at = datetime.utcnow() + timedelta(seconds=1)
+                self.db.session.commit()
+                self.assertTrue(message_push.process(*message_push.claim()))
+                provider.assert_not_called()
+                with patch.object(message_push, "stage") as stage:
+                    delivery._private(data["message_id"])
+                    stage.assert_not_called()
+            finally:
+                sender.created_at = original
+                self.db.session.commit()
+
+    def test_push_rechecks_deletion_and_revocation_after_staging(self):
+        from app.services import durable_messaging as delivery, message_push, apns_service, web_push_service
+        from app.models.chat_message_model import PrivateMessage
+        from app.models.group_model import GroupMember
+        from app.models.user_model import User
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        alice.emit("send_group_message", dict(group_id=gid, message="cipher",
+                   encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="group-op"))
+        with self.app.app_context(), patch.dict(self.app.config, MESSAGING_DURABLE_PUSH=True), \
+                patch.object(apns_service, "_configuration", return_value=None), \
+                patch.object(web_push_service, "_sender_config", return_value=True), \
+                patch.object(web_push_service, "process_notification_task") as provider:
+            self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="op")
+            self.assertEqual(delivery.drain(), 2)
+            self.assertEqual(message_push.health()["pending"], 2)
+            PrivateMessage.query.one().deleted_for_everyone = True
+            user = User.query.filter_by(username="bob").one()
+            GroupMember.query.filter_by(user_id=user.id, group_id=gid).delete()
+            self.db.session.commit()
+            for _ in range(2):
+                self.assertTrue(message_push.process(*message_push.claim()))
+            provider.assert_not_called()
+            self.assertEqual(message_push.health()["pending"], 0)
+
+    def test_provider_recovery_is_independent_of_message_delivery(self):
+        from app.services import durable_messaging as delivery, message_push, apns_service, web_push_service
+        from app.models.chat_message_model import MessagePush
+        with self.app.app_context(), patch.dict(self.app.config, MESSAGING_DURABLE_PUSH=True), \
+                patch.object(apns_service, "_configuration", return_value=True), \
+                patch.object(web_push_service, "_sender_config", return_value=None), \
+                patch.object(apns_service, "process_notification_task") as provider, \
+                patch.object(delivery.push_notification_service, "enqueue_notification") as legacy:
+            data, _ = self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="op")
+            self.assertEqual(delivery.drain(), 1)
+            delivery._private(data["message_id"])
+            self.assertEqual(MessagePush.query.count(), 1)
+            self.assertEqual(delivery.dispatch_health()["pending"], 0)
+            legacy.assert_not_called()
+            old = message_push.claim()
+            self.assertIsNone(message_push.claim())
+            MessagePush.query.one().available_at = datetime.utcnow() - timedelta(seconds=1)
+            self.db.session.commit()
+            current = message_push.claim()
+            self.assertFalse(message_push.process(*old))
+            provider.assert_not_called()
+            provider.side_effect = TimeoutError
+            self.assertFalse(message_push.process(*current))
+            self.assertEqual(MessagePush.query.one().error_class, "TimeoutError")
+            MessagePush.query.one().available_at = datetime.utcnow() - timedelta(seconds=1)
+            self.db.session.commit()
+            provider.side_effect = None
+            self.assertTrue(message_push.process(*message_push.claim()))
+            self.assertEqual(provider.call_count, 2)
+            self.assertEqual(provider.call_args.args[0]["notification"],
+                             dict(account="bob", kind="private", sender="alice", eventId=data["message_id"]))
+            self.assertIsNone(message_push.claim())
+
+    def test_contact_broker_failure_keeps_job_and_recomputes_unread_on_retry(self):
+        from app.services import durable_messaging as delivery
+        from app.services.dispatch_broker import BrokerPublishFailed
+        with self.app.app_context():
+            data, _ = self.message_service.send_message_with_status(
+                "alice", "bob", "body", "key", client_message_id="op")
+            job, = delivery.claim()
+            updates = []
+            def publish(event, body, **kwargs):
+                if event == "contacts_updated" and body["contact"] == "alice":
+                    updates.append(body["unread_count"])
+                    if len(updates) == 1:
+                        raise BrokerPublishFailed()
+            with patch.object(delivery.socketio, "emit", side_effect=publish):
+                self.assertFalse(delivery.process(*job))
+                self.assertEqual(delivery.dispatch_health()["broker_failures"], 1)
+                delivery.receipts("bob", [data["message_id"]], True)
+                self.assertTrue(delivery.retry_failed(job[0]))
+                retry, = delivery.claim()
+                self.assertTrue(delivery.process(*retry))
+                self.assertEqual(updates, [1, 0])
+                self.assertEqual(delivery.dispatch_health()["pending"], 0)
+
+    def test_push_enqueue_failure_is_visible_and_replay_is_fenced(self):
+        from app.services import durable_messaging as delivery
+        with self.app.app_context():
+            self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="op")
+            job, = delivery.claim()
+            self.assertFalse(delivery.retry_failed(job[0]))
+            with patch.object(delivery.push_notification_service, "enqueue_notification", return_value=False):
+                self.assertFalse(delivery.process(*job))
+            self.assertEqual(delivery.dispatch_health()["push_failures"], 1)
+            self.assertTrue(delivery.retry_failed(job[0]))
+            current, = delivery.claim()
+            self.assertFalse(delivery.retry_failed(job[0]))
+            self.assertTrue(delivery.process(*current))
+            self.assertFalse(delivery.retry_failed(job[0]))
+            self.assertEqual(delivery.dispatch_health()["pending"], 0)
+
+    def test_tied_history_and_retry_after_cache_failure(self):
+        from app.services import durable_messaging as delivery, history_cursor
+        from app.models.chat_message_model import PrivateMessage, MessageDispatch
+        with self.app.app_context():
+            for n in range(3):
+                self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id=str(n))
+            PrivateMessage.query.update(dict(timestamp=datetime.utcnow()))
+            self.db.session.commit()
+            first = delivery.repo.get_private_message_history("bob", "alice", 2)
+            cursor = history_cursor.encode("private", "bob", "alice", first["next_before"], first["next_id"])
+            with self.assertRaises(ValueError):
+                history_cursor.decode("private", "carol", "alice", cursor)
+            second = delivery.repo.get_private_message_history("bob", "alice", 2,
+                     history_cursor.decode("private", "bob", "alice", cursor))
+            self.assertEqual(len({m["message_id"] for m in first["messages"] + second["messages"]}), 3)
+            with patch.object(delivery.repo, "record_conversation_timestamp", side_effect=ConnectionError):
+                self.assertEqual(delivery.drain(), 3)
+            self.assertEqual(MessageDispatch.query.filter_by(error_class="ConnectionError").count(), 3)
+            self.assertEqual(delivery.claim(), [])
+
+    def test_group_list_batches_unread_and_excludes_hides_expiry_and_rejoins(self):
+        from app.services import durable_messaging as delivery, group_service
+        from app.models.chat_message_model import GroupMessage, GroupMessageUserDelete
+        from app.models.group_model import GroupMember
+        from app.models.user_model import User
+        from sqlalchemy import event
+        groups = [self._create_group(f"batch-{i}") for i in range(5)]
+        with self.app.app_context():
+            ids = []
+            for gid in groups:
+                payload = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                    encrypted_keys={"alice": "a", "bob": "b"}, client_message_id=f"group-{gid}")
+                delivery.accept(payload)
+                ids.append(payload["message_id"])
+            delivery.receipts("bob", ids, False)
+            delivery.receipts("bob", [ids[1]], True)
+            self.db.session.add(GroupMessageUserDelete(message_id=ids[2], group_id=groups[2], username="bob"))
+            GroupMessage.query.filter_by(message_id=ids[3]).update(dict(expires_at=datetime.utcnow() - timedelta(seconds=1)))
+            bob = User.query.filter_by(username="bob").one()
+            GroupMember.query.filter_by(group_id=groups[4], user_id=bob.id).update(
+                dict(joined_at=datetime.utcnow() + timedelta(seconds=1)))
+            self.db.session.commit()
+            batches = []
+            def capture(conn, cursor, statement, params, context, many):
+                if "group_message_recipients" in statement and "GROUP BY" in statement:
+                    batches.append(1)
+            event.listen(self.db.engine, "before_cursor_execute", capture)
+            try:
+                result = group_service.get_user_groups("bob")
+            finally:
+                event.remove(self.db.engine, "before_cursor_execute", capture)
+            self.assertEqual(len(batches), 1)
+            self.assertEqual({g["id"]: g["unread_count"] for g in result},
+                             {gid: int(gid == groups[0]) for gid in groups})
+
+    def test_receipt_batch_scoped_and_replayed(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import GroupMessageRecipient, PrivateMessage
+        gid = self._create_group()
+        alice = self._connect(self.alice_token)
+        alice.emit("send_group_message", dict(group_id=gid, message="cipher",
+                   encrypted_keys={"alice":"a", "bob":"b"}, client_message_id="group-op"))
+        with self.app.app_context():
+            self.message_service.send_message_with_status("alice", "bob", "body", "key", client_message_id="p")
+            ids = [PrivateMessage.query.one().message_id, GroupMessageRecipient.query.one().message_id]
+            self.assertEqual(delivery.receipts("carol", ids, True), [])
+            self.assertEqual(len(delivery.receipts("bob", ids, False)), 2)
+            self.assertEqual(delivery.repo.get_group_unread_count("bob", gid), 1)
+            self.assertEqual(len(delivery.receipts("bob", ids, True)), 2)
+            self.assertEqual(delivery.receipts("bob", ids, False), [])
+            self.assertEqual(delivery.repo.get_group_unread_count("bob", gid), 0)
+
+    def test_backfill_rejects_misrouted_or_malformed_rows_before_insert(self):
+        import json
+        import migrate_chat_message_persistence as migration
+        from app.models.chat_message_model import PrivateMessage
+        with self.app.app_context(), patch.object(migration, "redis_client", self.fake_redis):
+            key = migration.repo._inbox_index_payload_key("bob")
+            payload = migration.repo.build_message_payload("alice", "cipher", "key", client_message_id="op")
+            mid = payload["message_id"]
+            for change in ({"message_id": "wrong"}, {"to": "eve"}, {"timestamp": "invalid"}):
+                self.fake_redis.hset(key, mid, json.dumps(dict(payload, **change)))
+                with self.assertRaises(ValueError):
+                    migration.backfill()
+                self.assertEqual(PrivateMessage.query.count(), 0)
+            self.fake_redis.hset(key, mid, json.dumps(payload))
+            self.assertEqual(migration.backfill()["private"], 1)
+            self.assertEqual(migration.backfill(verify_only=True)["checked"], 1)
+
+            for change in ({"message": "other"}, {"encrypted_key": "other"}, {"attachment": {"id": 2}},
+                           {"client_message_id": "different"}, {"encrypted_reply_key": "other"}):
+                self.fake_redis.hset(key, mid, json.dumps(dict(payload, **change)))
+                for verify in (True, False):
+                    with self.assertRaisesRegex(ValueError, "content conflicts"):
+                        migration.backfill(verify_only=verify)
+                self.assertEqual(PrivateMessage.query.one().encrypted_key, "key")
+
+    def test_backfill_rejects_ambiguous_keys_and_cross_scope_ids(self):
+        import json
+        import migrate_chat_message_persistence as migration
+        from app.models.chat_message_model import GroupMessage, GroupMessageRecipient
+        from app.services import durable_messaging as delivery
+        gid = self._create_group()
+        with self.app.app_context(), patch.object(migration, "redis_client", self.fake_redis):
+            payload = delivery.repo.build_group_message_payload("alice", gid, "original",
+                      encrypted_keys={"bob": "wrapped"}, client_message_id="op")
+            mid = payload["message_id"]
+            key = delivery.repo._group_inbox_index_payload_key("bob", gid)
+            delivery.repo.store_group_key_records(gid, "alice", "ref", {"bob": "other"})
+            for changes in (dict(group_key_ref="ref"),
+                            dict(recipient_key_records=[dict(recipient="bob", encrypted_key="other"),
+                                                        dict(recipient="bob", encrypted_key="wrapped")]),
+                            dict(encryption_mode="none")):
+                self.fake_redis.hset(key, mid, json.dumps(dict(payload, **changes)))
+                with self.assertRaises(ValueError):
+                    migration.backfill()
+                self.assertEqual(GroupMessage.query.count(), 0)
+                self.assertEqual(GroupMessageRecipient.query.count(), 0)
+            private = delivery.repo.build_message_payload("alice", "cipher", "key")
+            delivery.repo._upsert_private_message(dict(private, message_id=mid), "bob")
+            self.fake_redis.hset(key, mid, json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "overlaps"):
+                migration.backfill()
+            self.assertEqual(GroupMessage.query.count(), 0)
+
+    def test_legacy_backfill_preserves_canonical_and_keys(self):
+        import json
+        import migrate_chat_message_persistence as migration
+        from app.models.chat_message_model import GroupMessageRecipient, GroupMessage
+        from app.services import durable_messaging as delivery
+        gid = self._create_group()
+        with self.app.app_context(), patch.object(migration, "redis_client", self.fake_redis):
+            payload = delivery.repo.build_group_message_payload("alice", gid, "original",
+                      encrypted_keys={"bob":"wrapped"}, client_message_id="op")
+            key = delivery.repo._group_inbox_index_payload_key("bob", gid)
+            self.fake_redis.hset(key, payload["message_id"], json.dumps(payload))
+            self.assertEqual(migration.backfill()["recipients"], 1)
+            for change in ({"message": "stale"}, {"encrypted_key": "wrong"},
+                           {"encrypted_keys": {"bob": "wrong"}, "recipient_key_records": []}):
+                self.fake_redis.hset(key, payload["message_id"], json.dumps(dict(payload, **change)))
+                for verify in (False, True):
+                    with self.assertRaises(ValueError):
+                        migration.backfill(verify_only=verify)
+            self.fake_redis.hset(key, payload["message_id"], json.dumps(payload))
+            self.assertEqual(migration.backfill()["group"], 0)
+            self.assertEqual(migration.backfill(verify_only=True)["checked"], 1)
+            self.assertEqual(GroupMessage.query.one().encrypted_message, "original")
+            self.assertEqual(GroupMessageRecipient.query.one().encrypted_key, "wrapped")

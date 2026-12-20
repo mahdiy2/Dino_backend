@@ -51,7 +51,7 @@ def _normalize_contact_candidates(username, contacts, max_count):
     return normalized
 
 
-def _build_contact_items(contact_usernames, unread_summary):
+def _build_contact_items(contact_usernames, unread_summary, heads=None):
     contact_users = (
         User.query.filter(User.username.in_(contact_usernames)).all()
         if contact_usernames
@@ -80,8 +80,8 @@ def _build_contact_items(contact_usernames, unread_summary):
     for contact_username in contact_usernames:
         sender_summary = unread_summary["per_sender"].get(contact_username)
         has_message = sender_summary is not None
-        last_message = None
-        if sender_summary:
+        last_message = heads.get(contact_username) if heads is not None else None
+        if heads is None and sender_summary:
             last_message = {
                 "from": sender_summary.get("sender"),
                 "type": sender_summary.get("last_type", "text"),
@@ -120,6 +120,17 @@ def get_contacts_delta(username, contacts):
     if not normalized_contacts:
         return {"contacts": []}
 
+    from app.services.durable_messaging import enabled
+    if enabled():
+        visible = message_repository.visible_contacts(username, normalized_contacts)
+        eligible = [name for name in normalized_contacts if name in visible]
+        if not eligible:
+            return {"contacts": []}
+        summary = message_repository.get_private_unread_summary(username, contacts=eligible)
+        heads = (message_repository.projected_contact_details(username, eligible)
+                 if message_repository.projected_unread_enabled() else None)
+        return {"contacts": _build_contact_items(eligible, {"per_sender": summary}, heads)}
+
     followed_contacts = set(follow_service.get_following_for_username(username))
     unread_summary = notification_service.get_unread_summary_map(username)
     pending_senders = set(unread_summary["per_sender"].keys())
@@ -155,57 +166,17 @@ def get_contacts_with_message_status(username, page=1, limit=DEFAULT_CONTACTS_LI
     if limit > MAX_CONTACTS_LIMIT:
         limit = MAX_CONTACTS_LIMIT
 
-    followed_contacts = follow_service.get_following_for_username(username)
-    unread_summary = notification_service.get_unread_summary_map(username)
-    pending_senders = set(unread_summary["per_sender"].keys())
-    sender_last_timestamp = {
-        sender: summary.get("last_timestamp")
-        for sender, summary in unread_summary["per_sender"].items()
-    }
+    from app.services.durable_messaging import enabled
+    heads = None
+    if enabled() and message_repository.projected_unread_enabled():
+        total, page_usernames = message_repository.projected_contacts(username, (page - 1) * limit, limit)
+        heads = message_repository.projected_contact_details(username, page_usernames)
+        unread_summary = {"per_sender": message_repository.projected_unread(
+            username, contacts=page_usernames) if page_usernames else {}}
+    else:
+        total, page_usernames, unread_summary = _legacy_contact_page(username, page, limit)
 
-    all_contact_set = set(followed_contacts) | pending_senders
-
-    contact_timestamp_scores = message_repository.get_contact_timestamp_scores(
-        username,
-        all_contact_set,
-    )
-    missing_timestamp_contacts = {
-        contact: sender_last_timestamp.get(contact)
-        for contact, score in contact_timestamp_scores.items()
-        if score is None and sender_last_timestamp.get(contact)
-    }
-    if missing_timestamp_contacts:
-        message_repository.record_conversation_timestamps_batch(
-            username,
-            missing_timestamp_contacts,
-        )
-        refreshed_scores = message_repository.get_contact_timestamp_scores(
-            username,
-            missing_timestamp_contacts.keys(),
-        )
-        contact_timestamp_scores.update(refreshed_scores)
-
-    total_with_ts = message_repository.count_contacts_with_timestamps(username)
-    offset = (page - 1) * limit
-    sorted_pairs = message_repository.get_contacts_sorted_by_last_message(
-        username, offset=offset, count=limit
-    )
-    sorted_usernames = [pair[0] for pair in sorted_pairs]
-    remaining_without_ts = sorted(
-        contact
-        for contact, score in contact_timestamp_scores.items()
-        if score is None
-    )
-
-    total = total_with_ts + len(remaining_without_ts)
-
-    page_usernames = list(sorted_usernames)
-    if len(page_usernames) < limit:
-        remaining_offset = max(0, offset - total_with_ts)
-        remaining_slice = remaining_without_ts[remaining_offset:remaining_offset + (limit - len(page_usernames))]
-        page_usernames.extend(remaining_slice)
-
-    result = _build_contact_items(page_usernames, unread_summary)
+    result = _build_contact_items(page_usernames, unread_summary, heads)
 
     current_user = User.query.filter_by(username=username).first()
     groups = group_repository.get_groups_for_user(current_user.id) if current_user else []
@@ -267,3 +238,57 @@ def _build_media_url(object_name):
     if base_url:
         return f"{base_url}/media/{object_name}"
     return f"/media/{object_name}"
+
+
+def _legacy_contact_page(username, page, limit):
+    followed_contacts = follow_service.get_following_for_username(username)
+    unread_summary = notification_service.get_unread_summary_map(username)
+    pending_senders = set(unread_summary["per_sender"].keys())
+    sender_last_timestamp = {
+        sender: summary.get("last_timestamp")
+        for sender, summary in unread_summary["per_sender"].items()
+    }
+
+    all_contact_set = set(followed_contacts) | pending_senders
+
+    contact_timestamp_scores = message_repository.get_contact_timestamp_scores(
+        username,
+        all_contact_set,
+    )
+    missing_timestamp_contacts = {
+        contact: sender_last_timestamp.get(contact)
+        for contact, score in contact_timestamp_scores.items()
+        if score is None and sender_last_timestamp.get(contact)
+    }
+    if missing_timestamp_contacts:
+        message_repository.record_conversation_timestamps_batch(
+            username,
+            missing_timestamp_contacts,
+        )
+        refreshed_scores = message_repository.get_contact_timestamp_scores(
+            username,
+            missing_timestamp_contacts.keys(),
+        )
+        contact_timestamp_scores.update(refreshed_scores)
+
+    total_with_ts = message_repository.count_contacts_with_timestamps(username)
+    offset = (page - 1) * limit
+    sorted_pairs = message_repository.get_contacts_sorted_by_last_message(
+        username, offset=offset, count=limit
+    )
+    sorted_usernames = [pair[0] for pair in sorted_pairs]
+    remaining_without_ts = sorted(
+        contact
+        for contact, score in contact_timestamp_scores.items()
+        if score is None
+    )
+
+    total = total_with_ts + len(remaining_without_ts)
+
+    page_usernames = list(sorted_usernames)
+    if len(page_usernames) < limit:
+        remaining_offset = max(0, offset - total_with_ts)
+        remaining_slice = remaining_without_ts[remaining_offset:remaining_offset + (limit - len(page_usernames))]
+        page_usernames.extend(remaining_slice)
+
+    return total, page_usernames, unread_summary

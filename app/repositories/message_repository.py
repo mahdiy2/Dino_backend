@@ -3,7 +3,7 @@ import uuid
 from fnmatch import fnmatch
 from datetime import datetime, timezone
 
-from flask import has_app_context
+from flask import current_app, has_app_context
 from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 
@@ -357,7 +357,7 @@ def get_group_key_record_map(group_id, sender, group_key_ref, recipient_username
     )
 
 
-def store_group_key_records(group_id, sender, group_key_ref, recipient_keys):
+def store_group_key_records(group_id, sender, group_key_ref, recipient_keys, *, auto_commit=True):
     if not _db_available():
         return 0
 
@@ -408,7 +408,8 @@ def store_group_key_records(group_id, sender, group_key_ref, recipient_keys):
         if row.encrypted_key != encrypted_key:
             row.encrypted_key = encrypted_key
 
-    db.session.commit()
+    if auto_commit:
+        db.session.commit()
     return inserted
 
 
@@ -1121,7 +1122,8 @@ def push_message_payload(recipient, payload):
 
 
 def _hydrate_private_pending_from_redis(username):
-    if not _db_available():
+    if not _db_available() or (has_app_context() and current_app.config.get("DURABLE_MESSAGING")
+                               and current_app.config.get("MESSAGING_BACKFILL_VERIFIED")):
         return
 
     existing_count = (
@@ -1148,8 +1150,31 @@ def _hydrate_private_pending_from_redis(username):
         return
 
     for payload in redis_pending:
+        # Legacy fallback is insert-only. A missing timestamp must never be
+        # converted to the current time and attributed to a replacement user.
+        if not isinstance(payload, dict) or not _parse_optional_iso_datetime(payload.get("timestamp")):
+            continue
+        mid = payload.get("message_id")
+        if not mid or PrivateMessage.query.filter_by(message_id=mid).first():
+            continue
         _upsert_private_message(payload, username, auto_commit=False)
     db.session.commit()
+
+
+def _private_pending_scope(username):
+    return (
+        db.session.query(User.id).filter(User.username == username,
+            User.created_at <= PrivateMessage.timestamp, User.is_suspended.is_(False)).exists(),
+        ~db.session.query(PrivateMessageUserDelete.id).filter(
+            PrivateMessageUserDelete.message_id == PrivateMessage.message_id,
+            PrivateMessageUserDelete.username == username).exists(),
+    )
+
+
+def _current_private_sender():
+    return db.session.query(User.id).filter(
+        User.username == PrivateMessage.sender_username, User.created_at <= PrivateMessage.timestamp,
+        User.is_suspended.is_(False)).exists()
 
 
 def _query_private_pending_rows(username, limit=None):
@@ -1161,9 +1186,9 @@ def _query_private_pending_rows(username, limit=None):
     query = (
         PrivateMessage.query.filter_by(
             recipient_username=username,
-            deleted_for_everyone=False,
         )
-        .filter(PrivateMessage.delivered_at.is_(None))
+        .filter(PrivateMessage.deleted_for_everyone.is_(False), PrivateMessage.delivered_at.is_(None),
+                _current_private_sender(), *_private_pending_scope(username))
         .order_by(PrivateMessage.timestamp.asc(), PrivateMessage.id.asc())
     )
     if limit is not None:
@@ -1237,7 +1262,8 @@ def peek_messages_batch(username, limit=100):
         )
 
     rows = _query_private_pending_rows(username, limit=safe_limit)
-    return [_private_message_to_payload(row) for row in rows]
+    reactions = get_message_reactions_bulk([row.message_id for row in rows])
+    return [_private_message_to_payload(row, reactions.get(row.message_id, [])) for row in rows]
 
 
 def get_pending_count(username):
@@ -1257,26 +1283,155 @@ def get_pending_count(username):
             recipient_username=username,
             deleted_for_everyone=False,
         )
-        .filter(PrivateMessage.delivered_at.is_(None))
+        .filter(PrivateMessage.delivered_at.is_(None),
+                _current_private_sender(), *_private_pending_scope(username))
         .count()
     )
 
 
-def get_private_unread_summary(username):
+def projected_unread_enabled():
+    return (current_app.config.get("MESSAGING_UNREAD_PROJECTION", False)
+            and db.session.get_bind().dialect.name == "postgresql")
+
+
+UNREAD_SUMMARY_SQL = """
+    SELECT c.sender,c.total,h.message_type,h.sent_at,h.message_id
+    FROM users u JOIN messaging_unread_counts c ON c.account_id=u.id AND c.total>0
+    JOIN users peer ON peer.id=c.sender_id AND peer.username=c.sender AND peer.is_suspended IS FALSE
+    CROSS JOIN LATERAL (
+        SELECT message_id,message_type,sent_at FROM messaging_unread_items
+        WHERE account_id=c.account_id AND sender=c.sender AND sender_id=c.sender_id
+        ORDER BY sent_at DESC,row_id DESC LIMIT 1
+    ) h
+    WHERE u.username=:owner AND u.is_suspended IS FALSE
+"""
+
+
+def projected_unread(username, contact=None, *, contacts=None):
+    from sqlalchemy import text
+    sql = UNREAD_SUMMARY_SQL + (" AND c.sender=:contact" if contact else "")
+    if contacts is not None:
+        sql += " AND c.sender = ANY(:contacts)"
+    rows = db.session.execute(text(sql), {"owner": username, "contact": contact, "contacts": contacts})
+    return {r.sender: dict(sender=r.sender, count=r.total, last_type=r.message_type,
+                           last_timestamp=_format_iso_datetime(r.sent_at), message_id=r.message_id)
+            for r in rows}
+
+
+CONTACT_PAGE_SQL = """
+    WITH heads AS NOT MATERIALIZED (
+        SELECT peer.username,h.sent_at,h.row_id,h.peer_id
+        FROM messaging_contact_heads h JOIN users peer ON peer.id=h.peer_id
+        WHERE h.account_id=:uid AND h.sent_at IS NOT NULL
+          AND peer.is_suspended IS FALSE
+    ), follows_only AS NOT MATERIALIZED (
+        SELECT peer.username FROM follows f JOIN users peer ON peer.id=f.following_id
+        WHERE f.follower_id=:uid AND peer.is_suspended IS FALSE
+          AND NOT EXISTS (SELECT 1 FROM messaging_contact_heads h
+              WHERE h.account_id=f.follower_id AND h.peer_id=f.following_id AND h.sent_at IS NOT NULL)
+    ), counts AS (
+        SELECT (SELECT count(*) FROM heads) AS n, (SELECT count(*) FROM follows_only) AS extra
+    ), page AS (
+        (SELECT username,sent_at,row_id FROM heads ORDER BY sent_at DESC,row_id DESC,peer_id
+         LIMIT :size OFFSET :skip)
+        UNION ALL
+        (SELECT username,NULL,NULL FROM follows_only ORDER BY username COLLATE "C"
+         LIMIT (SELECT greatest(0,:size-greatest(0,n-:skip)) FROM counts)
+         OFFSET (SELECT greatest(0,:skip-n) FROM counts))
+    )
+    SELECT counts.n+counts.extra AS total,page.username FROM counts LEFT JOIN page ON TRUE
+    ORDER BY page.sent_at DESC NULLS LAST,page.row_id DESC,page.username COLLATE "C"
+"""
+
+
+def projected_contact_details(username, contacts):
+    """Fetch metadata only for the selected directed heads, including sent or read messages."""
+    if not contacts:
+        return {}
+    from sqlalchemy import text
+    rows = db.session.execute(text("""
+        SELECT peer.username, m.sender_username, m.message_type, h.sent_at
+        FROM users viewer
+        JOIN messaging_contact_heads h ON h.account_id=viewer.id
+        JOIN users peer ON peer.id=h.peer_id
+        JOIN private_messages m ON m.id=h.row_id AND m.timestamp=h.sent_at
+        WHERE viewer.username=:owner AND peer.username=ANY(:contacts)
+          AND viewer.is_suspended IS FALSE AND peer.is_suspended IS FALSE
+          AND h.sent_at >= greatest(viewer.created_at,peer.created_at)
+          AND m.deleted_for_everyone IS FALSE
+          AND ((m.sender_username=viewer.username AND m.recipient_username=peer.username)
+            OR (m.recipient_username=viewer.username AND m.sender_username=peer.username))
+          AND NOT EXISTS (SELECT 1 FROM private_message_user_deletes d
+                           WHERE d.message_id=m.message_id AND d.username=viewer.username)
+    """), dict(owner=username, contacts=contacts))
+    return {r.username: {"from": r.sender_username, "type": r.message_type,
+                         "timestamp": _format_iso_datetime(r.sent_at)} for r in rows}
+
+
+def projected_contacts(username, offset, limit):
+    """Page current account IDs in SQL. Hydrate only the selected usernames."""
+    from sqlalchemy import text
+    # Bind the actual ID so PostgreSQL can use per-owner cardinality statistics.
+    # An uncorrelated username subquery hid skew and caused a full head sort.
+    uid = db.session.query(User.id).filter_by(username=username, is_suspended=False).scalar()
+    if uid is None:
+        return 0, []
+    rows = db.session.execute(text(CONTACT_PAGE_SQL), dict(uid=uid, skip=offset, size=limit)).all()
+    return rows[0].total, [row.username for row in rows if row.username is not None]
+
+
+def visible_contacts(username, contacts):
+    """Bound delta eligibility to requested users and their current account lifetimes."""
+    from app.models.follow_model import Follow
+    from sqlalchemy.orm import aliased
+    owner = aliased(User)
+    peer = aliased(User)
+    def conversation(sender, recipient):
+        return db.session.query(PrivateMessage.id).filter(
+            PrivateMessage.sender_username == sender.username,
+            PrivateMessage.recipient_username == recipient.username,
+            PrivateMessage.timestamp >= owner.created_at, PrivateMessage.timestamp >= peer.created_at,
+            PrivateMessage.deleted_for_everyone.is_(False),
+            ~db.session.query(PrivateMessageUserDelete.id).filter(
+                PrivateMessageUserDelete.message_id == PrivateMessage.message_id,
+                PrivateMessageUserDelete.username == username).exists()).exists()
+    followed = db.session.query(Follow.id).filter(
+        Follow.follower_id == owner.id, Follow.following_id == peer.id).exists()
+    return {name for name, in db.session.query(peer.username).select_from(owner).join(
+        peer, peer.username.in_(contacts)).filter(
+        owner.username == username, owner.is_suspended.is_(False), peer.is_suspended.is_(False),
+        or_(followed, conversation(owner, peer), conversation(peer, owner)))}
+
+
+def get_private_unread_summary(username, contact=None, *, contacts=None):
     if not _db_available():
         return {}
 
-    _hydrate_private_pending_from_redis(username)
+    from app.services.durable_messaging import enabled
+    if enabled():
+        if projected_unread_enabled():
+            return projected_unread(username, contact, contacts=contacts)
+        # Return one row per sender, even for large offline backlogs.
+        sender = PrivateMessage.sender_username
+        order = (PrivateMessage.timestamp.desc(), PrivateMessage.id.desc())
+        query = db.session.query(
+            sender.label("sender"), PrivateMessage.timestamp, PrivateMessage.message_id, PrivateMessage.message_type,
+            db.func.count().over(partition_by=sender).label("total"),
+            db.func.row_number().over(partition_by=sender, order_by=order).label("rank"),
+        ).filter(PrivateMessage.recipient_username == username, PrivateMessage.seen_at.is_(None),
+                 PrivateMessage.deleted_for_everyone.is_(False),
+                 *_private_pending_scope(username),
+                 _current_private_sender())
+        if contact:
+            query = query.filter(sender == contact)
+        if contacts is not None:
+            query = query.filter(sender.in_(contacts))
+        ranked = query.subquery()
+        return {r.sender: dict(sender=r.sender, count=r.total, last_type=r.message_type,
+                               last_timestamp=_format_iso_datetime(r.timestamp), message_id=r.message_id)
+                for r in db.session.query(ranked).filter(ranked.c.rank == 1)}
 
-    rows = (
-        PrivateMessage.query.filter_by(
-            recipient_username=username,
-            deleted_for_everyone=False,
-        )
-        .filter(PrivateMessage.delivered_at.is_(None))
-        .order_by(PrivateMessage.timestamp.asc(), PrivateMessage.id.asc())
-        .all()
-    )
+    rows = _query_private_pending_rows(username)
     per_sender = {}
     for row in rows:
         sender = row.sender_username
@@ -1308,6 +1463,9 @@ def get_private_message_history(username, chat_id, limit=50, before_timestamp=No
         }
 
     safe_limit = max(1, min(200, int(limit or 50)))
+    before_id = None
+    if isinstance(before_timestamp, tuple):
+        before_timestamp, before_id = before_timestamp
     before_dt = _parse_optional_iso_datetime(before_timestamp)
 
     user_deleted_subquery = (
@@ -1336,8 +1494,16 @@ def get_private_message_history(username, chat_id, limit=50, before_timestamp=No
         )
         .order_by(PrivateMessage.timestamp.desc(), PrivateMessage.id.desc())
     )
+    query = query.filter(db.session.query(User.id).filter(
+        User.username == username, User.created_at <= PrivateMessage.timestamp,
+        User.is_suspended.is_(False)).exists(), db.session.query(User.id).filter(
+        User.username == chat_id, User.created_at <= PrivateMessage.timestamp,
+        User.is_suspended.is_(False)).exists())
     if before_dt is not None:
-        query = query.filter(PrivateMessage.timestamp < before_dt)
+        older = PrivateMessage.timestamp < before_dt
+        if before_id is not None:
+            older = or_(older, and_(PrivateMessage.timestamp == before_dt, PrivateMessage.id < before_id))
+        query = query.filter(older)
 
     rows = query.limit(safe_limit + 1).all()
     has_more = len(rows) > safe_limit
@@ -1366,6 +1532,7 @@ def get_private_message_history(username, chat_id, limit=50, before_timestamp=No
         ],
         "has_more": has_more,
         "next_before": next_before,
+        "next_id": rows[0].id if next_before else None,
     }
 
 
@@ -1559,6 +1726,7 @@ def classify_private_message_ids_for_chat(recipient, sender, message_ids):
         )
         .filter(
             PrivateMessage.message_id.in_(normalized_ids),
+            *_private_pending_scope(recipient),
             PrivateMessage.deleted_for_everyone.is_(False),
         )
         .all()
@@ -1712,24 +1880,7 @@ def _normalize_reaction_emoji(raw_emoji):
 def get_message_reactions(message_id):
     if not isinstance(message_id, str) or not message_id:
         return []
-    if not _db_available():
-        return []
-
-    rows = (
-        MessageReaction.query.filter(
-            MessageReaction.message_id == message_id
-        )
-        .order_by(MessageReaction.created_at.asc(), MessageReaction.id.asc())
-        .all()
-    )
-    return [
-        {
-            "username": row.username,
-            "emoji": row.emoji,
-            "updated_at": _format_iso_datetime(row.updated_at),
-        }
-        for row in rows
-    ]
+    return get_message_reactions_bulk([message_id]).get(message_id, [])
 
 
 def get_message_reactions_bulk(message_ids):
@@ -1740,8 +1891,11 @@ def get_message_reactions_bulk(message_ids):
         return {}
 
     rows = (
-        MessageReaction.query.filter(
-            MessageReaction.message_id.in_(normalized_ids)
+        # A username can outlive its owner. Keep old rows intact without
+        # attributing an earlier account's reaction to its replacement.
+        MessageReaction.query.join(User, User.username == MessageReaction.username).filter(
+            MessageReaction.message_id.in_(normalized_ids),
+            User.created_at <= MessageReaction.created_at,
         )
         .order_by(
             MessageReaction.message_id.asc(),
@@ -2394,6 +2548,22 @@ def get_private_deleted_message_ids(username, chat_id, message_ids):
     return [message_id for message_id in normalized_ids if message_id in deleted_set]
 
 
+def cache_group_expiry(usernames, group_id, message_id, payload, *, rooms=None):
+    """Mirror an already committed tombstone without rewriting SQL per member."""
+    event = json.dumps({"event": "group_message_deleted", "payload": payload})
+    for start in range(0, len(usernames), 100):
+        with redis_client.pipeline() as pipe:
+            for username in usernames[start:start + 100]:
+                deleted = f"group_deleted:{username}:{group_id}"
+                events = f"message_delete_events:{rooms[username] if rooms is not None else username}"
+                pipe.sadd(deleted, message_id)
+                pipe.expire(deleted, MESSAGE_DELETED_TTL_SECONDS)
+                pipe.rpush(events, event)
+                pipe.expire(events, MESSAGE_DELETE_EVENT_TTL_SECONDS)
+            pipe.execute()
+    delete_message_metadata(message_id)
+
+
 def mark_group_message_deleted(username, group_id, message_id):
     if not username or not group_id or not message_id:
         return
@@ -2541,8 +2711,11 @@ def pop_message_deletion_events(username):
     if not username:
         return []
     key = f"message_delete_events:{username}"
-    raw_events = redis_client.lrange(key, 0, -1)
-    redis_client.delete(key)
+    # MULTI/EXEC prevents a concurrent append between the read and removal.
+    pipe = redis_client.pipeline()
+    pipe.lrange(key, 0, -1)
+    pipe.delete(key)
+    raw_events, _ = pipe.execute()
 
     events = []
     for raw in raw_events:
@@ -2565,8 +2738,10 @@ def record_conversation_timestamp(user_a, user_b, iso_timestamp=None):
             ts = dt.timestamp()
         except (ValueError, AttributeError):
             ts = datetime.now(timezone.utc).timestamp()
-    redis_client.zadd(f"contact_ts:{user_a}", {user_b: ts})
-    redis_client.zadd(f"contact_ts:{user_b}", {user_a: ts})
+    with redis_client.pipeline(transaction=False) as pipe:
+        pipe.zadd(f"contact_ts:{user_a}", {user_b: ts}, gt=True)
+        pipe.zadd(f"contact_ts:{user_b}", {user_a: ts}, gt=True)
+        pipe.execute()
 
 
 def _normalize_contact_usernames(contacts):
@@ -2879,7 +3054,8 @@ def push_group_message_to_member(group_id, username, payload):
 
 
 def _hydrate_group_pending_from_redis(username, group_id):
-    if not _db_available():
+    if not _db_available() or (has_app_context() and current_app.config.get("DURABLE_MESSAGING")
+                               and current_app.config.get("MESSAGING_BACKFILL_VERIFIED")):
         return
 
     existing_count = (
@@ -2906,10 +3082,18 @@ def _hydrate_group_pending_from_redis(username, group_id):
         return
 
     for payload in redis_pending:
-        message_id = (payload or {}).get("message_id")
-        if not message_id:
+        if not isinstance(payload, dict):
             continue
-        _upsert_group_message(payload, group_id, auto_commit=False)
+        message_id = payload.get("message_id")
+        timestamp = _parse_optional_iso_datetime(payload.get("timestamp"))
+        if not message_id or not timestamp:
+            continue
+        existing = GroupMessage.query.filter_by(message_id=message_id).first()
+        if existing is None:
+            _upsert_group_message(payload, group_id, auto_commit=False)
+        elif (existing.group_id != int(group_id) or existing.sender_username != payload.get("from")
+              or existing.timestamp != timestamp or existing.deleted_for_everyone):
+            continue
         recipient = GroupMessageRecipient.query.filter_by(
             message_id=message_id,
             recipient_username=username,
@@ -2930,6 +3114,27 @@ def _hydrate_group_pending_from_redis(username, group_id):
     db.session.commit()
 
 
+def pending_group_ids(username):
+    """Only skip Redis hydration after migration and verification of legacy inboxes."""
+    if not (current_app.config.get("DURABLE_MESSAGING") and current_app.config.get("MESSAGING_BACKFILL_VERIFIED")):
+        return None
+    return {gid for gid, in db.session.query(GroupMessageRecipient.group_id).filter(
+        GroupMessageRecipient.recipient_username == username,
+        GroupMessageRecipient.delivered_at.is_(None)).distinct()}
+
+
+def _group_pending_scope(username):
+    return (
+        db.session.query(GroupMember.id).join(User, User.id == GroupMember.user_id).filter(
+            User.username == username, User.is_suspended.is_(False),
+            GroupMember.group_id == GroupMessage.group_id, User.created_at <= GroupMessage.timestamp,
+            GroupMember.joined_at <= GroupMessage.timestamp).exists(),
+        ~db.session.query(GroupMessageUserDelete.id).filter(
+            GroupMessageUserDelete.message_id == GroupMessage.message_id,
+            GroupMessageUserDelete.username == username).exists(),
+    )
+
+
 def _query_group_pending_rows(username, group_id, limit=None):
     if not _db_available():
         return []
@@ -2948,6 +3153,7 @@ def _query_group_pending_rows(username, group_id, limit=None):
             GroupMessageRecipient.delivered_at.is_(None),
             GroupMessage.deleted_for_everyone.is_(False),
             _active_group_message_filter(),
+            *_group_pending_scope(username),
         )
         .order_by(GroupMessage.timestamp.asc(), GroupMessage.id.asc())
     )
@@ -2991,18 +3197,38 @@ def peek_group_messages_batch_for_user(username, group_id, limit=100):
             end=safe_limit - 1,
         )
 
+    rows = _query_group_pending_rows(username, group_id, limit=safe_limit)
+    reactions = get_message_reactions_bulk([message.message_id for message, _ in rows])
     return [
-        _group_message_to_payload(
-            message_row,
-            recipient_username=username,
-            recipient_encrypted_key=recipient_row.encrypted_key,
-        )
-        for message_row, recipient_row in _query_group_pending_rows(
-            username,
-            group_id,
-            limit=safe_limit,
-        )
+        _group_message_to_payload(message, username, recipient.encrypted_key, reactions.get(message.message_id, []))
+        for message, recipient in rows
     ]
+
+
+def get_group_unread_counts(username, group_ids):
+    from app.services.durable_messaging import enabled
+    ids = list(dict.fromkeys(group_ids))
+    if not enabled():
+        # Legacy pending counts also hydrate Redis records individually.
+        return {gid: get_group_pending_count(username, gid) for gid in ids}
+    counts = {}
+    for start in range(0, len(ids), 100):
+        rows = db.session.query(GroupMessageRecipient.group_id, db.func.count()).join(
+            GroupMessage, and_(GroupMessage.message_id == GroupMessageRecipient.message_id,
+                               GroupMessage.group_id == GroupMessageRecipient.group_id)
+        ).filter(
+            GroupMessageRecipient.recipient_username == username,
+            GroupMessageRecipient.group_id.in_(ids[start:start + 100]),
+            GroupMessageRecipient.seen_at.is_(None),
+            GroupMessage.deleted_for_everyone.is_(False), _active_group_message_filter(),
+            *_group_pending_scope(username),
+        ).group_by(GroupMessageRecipient.group_id).all()
+        counts.update(rows)
+    return counts
+
+
+def get_group_unread_count(username, group_id):
+    return get_group_unread_counts(username, [group_id]).get(group_id, 0)
 
 
 def get_group_pending_count(username, group_id):
@@ -3029,6 +3255,7 @@ def get_group_pending_count(username, group_id):
             GroupMessageRecipient.delivered_at.is_(None),
             GroupMessage.deleted_for_everyone.is_(False),
             _active_group_message_filter(),
+            *_group_pending_scope(username),
         )
         .count()
     )
@@ -3180,6 +3407,9 @@ def get_group_message_history(group_id, username=None, limit=50, before_timestam
         }
 
     safe_limit = max(1, min(200, int(limit or 50)))
+    before_id = None
+    if isinstance(before_timestamp, tuple):
+        before_timestamp, before_id = before_timestamp
     before_dt = _parse_optional_iso_datetime(before_timestamp)
 
     base_filters = (
@@ -3203,18 +3433,11 @@ def get_group_message_history(group_id, username=None, limit=50, before_timestam
         base_filters = base_filters + (~user_deleted_subquery,)
 
     if normalized_username:
-        joined_at_row = (
-            db.session.query(GroupMember.joined_at)
-            .join(User, User.id == GroupMember.user_id)
-            .filter(
-                GroupMember.group_id == int(group_id),
-                User.username == normalized_username,
-            )
-            .first()
-        )
-        joined_at = joined_at_row[0] if joined_at_row else None
-        if joined_at is not None:
-            base_filters = base_filters + (GroupMessage.timestamp >= joined_at,)
+        base_filters += (db.session.query(GroupMember.id).join(User, User.id == GroupMember.user_id).filter(
+            GroupMember.group_id == GroupMessage.group_id, User.username == normalized_username,
+            User.is_suspended.is_(False), User.created_at <= GroupMessage.timestamp,
+            GroupMember.joined_at <= GroupMessage.timestamp,
+        ).exists(),)
 
     if normalized_username:
         query = (
@@ -3238,7 +3461,10 @@ def get_group_message_history(group_id, username=None, limit=50, before_timestam
             .order_by(GroupMessage.timestamp.desc(), GroupMessage.id.desc())
         )
     if before_dt is not None:
-        query = query.filter(GroupMessage.timestamp < before_dt)
+        older = GroupMessage.timestamp < before_dt
+        if before_id is not None:
+            older = or_(older, and_(GroupMessage.timestamp == before_dt, GroupMessage.id < before_id))
+        query = query.filter(older)
 
     rows = query.limit(safe_limit + 1).all()
     has_more = len(rows) > safe_limit
@@ -3293,6 +3519,7 @@ def get_group_message_history(group_id, username=None, limit=50, before_timestam
         "messages": payloads,
         "has_more": has_more,
         "next_before": next_before,
+        "next_id": first_row.id if next_before else None,
     }
 
 
@@ -3553,7 +3780,7 @@ def record_group_conversation_timestamp(group_id, iso_timestamp=None):
             ts = datetime.now(timezone.utc).timestamp()
 
     key_prefix = "group_ts"
-    redis_client.zadd(f"{key_prefix}:global", {str(group_id): ts})
+    redis_client.zadd(f"{key_prefix}:global", {str(group_id): ts}, gt=True)
 
 
 def _decode_redis_key(value):
@@ -3800,3 +4027,12 @@ def purge_user_data(username, candidate_usernames=None):
             owners = owners_by_group.get(group_id, set())
             for owner in owners:
                 redis_client.srem(f"group_deleted:{owner}:{group_id}", *removed_ids)
+
+
+def get_group_delivered_message_ids_for_sync(sent):
+    if not sent:
+        return []
+    return [mid for mid, in db.session.query(GroupMessageRecipient.message_id).filter(
+        GroupMessageRecipient.message_id.in_(sent),
+        GroupMessageRecipient.delivered_at.is_not(None),
+    ).distinct()]

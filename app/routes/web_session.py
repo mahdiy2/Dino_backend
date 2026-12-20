@@ -1,4 +1,5 @@
 import hashlib
+from datetime import timezone
 import os
 import secrets
 import time
@@ -6,11 +7,11 @@ from functools import wraps
 from urllib.parse import urlsplit
 
 from flask import g, jsonify, make_response, request
-from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
+from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
 
 from app.db import db
 from app.repositories import user_repository
-from app.services import auth_service
+from app.services import auth_service, policy_service
 
 COOKIE_NAME = "__Host-secmessage-session"
 SESSION_SECONDS = 24 * 60 * 60
@@ -60,6 +61,21 @@ def _digest(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _bound_identifier(user, nonce):
+    # The DB stores the digest of the entire opaque cookie, including this binding.
+    return nonce + "." + _digest(nonce + ":" + policy_service.messaging_account(user))
+
+
+def _owns_session(user, session, token):
+    if not user or getattr(user, "is_suspended", False):
+        return False
+    if "." in token:
+        return secrets.compare_digest(token, _bound_identifier(user, token.split(".", 1)[0]))
+    # Old cookies have no tag. Reject ambiguous same-second creation or replacement.
+    issued = session.expires_at - SESSION_SECONDS
+    return issued > user.created_at.replace(tzinfo=timezone.utc).timestamp()
+
+
 def _reply(payload, status=200):
     response = jsonify(payload)
     response.status_code = status
@@ -78,7 +94,8 @@ def authenticated_browser_session(require_origin=False):
     session = db.session.get(WebSession, _digest(token)) if token else None
     if session and session.expires_at > int(time.time()):
         user = user_repository.get_by_username(session.username)
-        if user and not getattr(user, "is_suspended", False):
+        if _owns_session(user, session, token):
+            g.messaging_account = policy_service.messaging_account(user)
             return session, None
     return None, _reply({"error": "Sign-in required"}, 401)
 
@@ -109,6 +126,7 @@ def feature_session(*, optional=False, writes_on_read=None, require_terms=False)
             if request.headers.get("Authorization") is not None or not has_browser_cookie:
                 verify_jwt_in_request(optional=optional)
                 g.feature_username = get_jwt_identity()
+                g.messaging_account = get_jwt().get("messaging_account")
                 if expected_account is not None and g.feature_username != expected_account:
                     return _reply({"error": "Signed-in account changed"}, 403)
                 return invoke()
@@ -145,7 +163,7 @@ def handle_web_session():
     if request.method == "GET":
         if existing and existing.expires_at > int(time.time()):
             user = user_repository.get_by_username(existing.username)
-            if user and not getattr(user, "is_suspended", False):
+            if _owns_session(user, existing, token):
                 return _reply({"username": user.username})
         return _reply({"username": None})
 
@@ -178,7 +196,7 @@ def handle_web_session():
         WebPushSubscription.session_digest.in_(expired.statement)
     ).delete(synchronize_session=False)
     WebSession.query.filter(WebSession.expires_at <= now).delete()
-    identifier = secrets.token_urlsafe(32)
+    identifier = _bound_identifier(user, secrets.token_urlsafe(32))
     db.session.add(WebSession(digest=_digest(identifier), username=user.username, expires_at=now + SESSION_SECONDS))
     db.session.commit()
     response = _reply({"username": user.username})

@@ -1,7 +1,7 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 from app.routes.web_session import feature_identity, feature_session
-from app.services import message_service
-from app.services.media_submission_replay import run_media_submission
+from app.services import message_service, history_cursor
+from app.services.media_submission_replay import attachment_admission, lock_attachment_owner, run_media_submission
 
 message_bp = Blueprint("messages", __name__)
 
@@ -21,9 +21,12 @@ def media_submission_capabilities():
 
 @message_bp.route("/attachments", methods=["POST"])
 @feature_session(require_terms=True)
+@attachment_admission
 def upload_attachment():
     username = feature_identity()
     file = request.files.get("file") or request.files.get("attachment")
+    if not lock_attachment_owner(username):
+        return jsonify({"error": "Attachment unavailable for this account"}), 403
 
     def execute(submission):
         try:
@@ -71,6 +74,11 @@ def private_history(chat_id):
     except (TypeError, ValueError):
         limit = 50
     before_timestamp = request.args.get("before")
+    if cursor := request.args.get("cursor"):
+        try:
+            before_timestamp = history_cursor.decode("private", username, chat_id, cursor)
+        except ValueError:
+            return jsonify(error="Invalid history cursor"), 400
 
     payload = message_service.get_private_message_history(
         username=username,
@@ -84,6 +92,9 @@ def private_history(chat_id):
             "messages": payload["messages"],
             "has_more": payload["has_more"],
             "next_before": payload["next_before"],
+            "next_cursor": history_cursor.encode(
+                "private", username, chat_id, payload["next_before"], payload["next_id"]
+            ) if payload.get("next_id") else None,
         }
     ), 200
 
@@ -97,6 +108,11 @@ def group_history(group_id):
     except (TypeError, ValueError):
         limit = 50
     before_timestamp = request.args.get("before")
+    if cursor := request.args.get("cursor"):
+        try:
+            before_timestamp = history_cursor.decode("group", username, group_id, cursor)
+        except ValueError:
+            return jsonify(error="Invalid history cursor"), 400
 
     from app.repositories import group_repository, user_repository
 
@@ -118,6 +134,9 @@ def group_history(group_id):
             "messages": payload["messages"],
             "has_more": payload["has_more"],
             "next_before": payload["next_before"],
+            "next_cursor": history_cursor.encode(
+                "group", username, group_id, payload["next_before"], payload["next_id"]
+            ) if payload.get("next_id") else None,
         }
     ), 200
 
@@ -198,3 +217,17 @@ def react_to_message():
         ), 200
 
     return jsonify({"error": "Unsupported message scope"}), 400
+
+
+@message_bp.get("/v2/sync")
+@feature_session()
+def sync_messages():
+    from flask import current_app
+    from app.services.message_sync import page
+    if not current_app.config.get("MESSAGING_SYNC_V2"):
+        return jsonify(error="Sync unavailable"), 404
+    try:
+        return jsonify(page(feature_identity(), request.args.get("cursor"), request.args.get("limit", 100),
+                            expected_account=g.messaging_account))
+    except ValueError:
+        return jsonify(error="Invalid cursor or limit"), 400

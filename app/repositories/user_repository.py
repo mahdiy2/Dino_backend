@@ -2,8 +2,14 @@ from app.models.user_model import User
 from app.db import db
 from app.repositories.profile_repository import create_profile_for_user
 
-def get_by_username(username: str):
-    return User.query.filter_by(username=username).first()
+def get_by_username(username: str, *, refresh=False):
+    query = User.query.filter_by(username=username)
+    return (query.populate_existing() if refresh else query).first()
+
+
+def lock_for_token_issue(username: str):
+    # Refresh the identity map after JWT validation and hold through signing.
+    return User.query.filter_by(username=username).populate_existing().with_for_update(read=True).first()
 
 
 def get_by_referral_code(referral_code: str):

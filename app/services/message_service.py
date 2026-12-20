@@ -208,20 +208,14 @@ def _log_attachment_upload(
     duration_ms: int | None = None,
     reason: str | None = None,
 ):
-    log_message = (
-        "message_attachment_upload event=%s scope=%s user=%s mime=%s size_bytes=%s duration_ms=%s reason=%s"
-    )
-    logger = current_app.logger
-    log_fn = getattr(logger, level, logger.info)
+    # MIME, usernames and rejection details may contain arbitrary user input.
+    log_fn = getattr(current_app.logger, level, current_app.logger.info)
     log_fn(
-        log_message,
+        "message_attachment_upload event=%s scope=%s size_bytes=%s duration_ms=%s",
         event,
-        upload_scope,
-        username,
-        mimetype or "-",
+        upload_scope if upload_scope in {"private", "group", "story"} else "other",
         size_bytes if size_bytes is not None else -1,
         duration_ms if duration_ms is not None else -1,
-        reason or "-",
     )
 
 
@@ -446,16 +440,21 @@ def send_message_with_status(
     sender_encrypted_message=None,
     sender_encrypted_key=None,
     client_message_id=None,
+    sender_incarnation=None,
+    sender_key=None,
+    recipient_key=None,
 ):
-    sender_user = user_repository.get_by_username(sender)
-    recipient_user = user_repository.get_by_username(recipient)
+    from app.services.durable_messaging import accept, enabled
+    if not enabled():
+        sender_user = user_repository.get_by_username(sender)
+        recipient_user = user_repository.get_by_username(recipient)
 
-    if not sender_user:
-        raise ValueError("Sender not found")
-    if not recipient_user:
-        raise ValueError("Recipient not found")
-    if block_repository.has_block_relation(sender_user.id, recipient_user.id):
-        raise PermissionError("Messaging is unavailable because one of you has blocked the other")
+        if not sender_user:
+            raise ValueError("Sender not found")
+        if not recipient_user:
+            raise ValueError("Recipient not found")
+        if block_repository.has_block_relation(sender_user.id, recipient_user.id):
+            raise PermissionError("Messaging is unavailable because one of you has blocked the other")
 
     if not encrypted_key:
         raise ValueError("Encrypted key is required")
@@ -489,6 +488,9 @@ def send_message_with_status(
         sender_encrypted_key=sender_encrypted_key,
         client_message_id=client_message_id,
     )
+    if enabled():
+        return accept(payload, recipient=recipient, sender_incarnation=sender_incarnation,
+                      sender_key=sender_key, recipient_key=recipient_key)
     canonical_payload, created = message_repository.push_message_payload(
         recipient,
         payload,

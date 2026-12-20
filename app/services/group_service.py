@@ -206,6 +206,7 @@ def get_user_groups(username: str):
         raise ValueError("User not found")
 
     groups = group_repository.get_groups_for_user(user.id)
+    unread = message_repository.get_group_unread_counts(username, [group.id for group in groups])
     creator_profile_by_user_id, member_count_by_group_id = _build_group_format_maps(groups)
     result = []
     for group in groups:
@@ -214,7 +215,7 @@ def get_user_groups(username: str):
             creator_profile_by_user_id=creator_profile_by_user_id,
             member_count_by_group_id=member_count_by_group_id,
         )
-        unread_count = message_repository.get_group_pending_count(username, group.id)
+        unread_count = unread.get(group.id, 0)
         formatted["has_unread"] = unread_count > 0
         formatted["unread_count"] = unread_count
         result.append(formatted)
@@ -233,7 +234,7 @@ def get_public_room_status(username: str):
     is_member = group_repository.is_member(public_room.id, user.id)
     formatted = _format_group(public_room)
     if is_member:
-        unread_count = message_repository.get_group_pending_count(username, public_room.id)
+        unread_count = message_repository.get_group_unread_count(username, public_room.id)
         formatted["has_unread"] = unread_count > 0
         formatted["unread_count"] = unread_count
     else:
@@ -509,11 +510,12 @@ def _format_group(
     creator_profile_by_user_id: dict[int, dict] | None = None,
     member_count_by_group_id: dict[int, int] | None = None,
 ) -> dict:
-    creator_profile_by_user_id = creator_profile_by_user_id or {}
     member_count_by_group_id = member_count_by_group_id or {}
 
-    creator_profile = creator_profile_by_user_id.get(group.creator_id)
-    if creator_profile is None:
+    # An empty batch result also proves the creator has no profile.
+    if creator_profile_by_user_id is not None:
+        creator_profile = creator_profile_by_user_id.get(group.creator_id)
+    else:
         profile = Profile.query.filter_by(user_id=group.creator_id).first()
         creator_profile = (
             {

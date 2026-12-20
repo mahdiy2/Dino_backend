@@ -228,3 +228,43 @@ class MessageReaction(db.Model):
             "message_id",
         ),
     )
+
+
+class MessageDispatch(db.Model):
+    """References only. Jobs never retain plaintext, keys or attachment URLs."""
+    __tablename__ = "message_dispatch"
+    id = db.Column(db.Integer, primary_key=True)
+    message_id = db.Column(db.String(64), nullable=False, unique=True)
+    kind = db.Column(db.String(12), nullable=False)
+    membership_version = db.Column(db.Integer)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    available_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    lease = db.Column(db.String(36))
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    error_class = db.Column(db.String(120))
+    completed_at = db.Column(db.DateTime)
+    __table_args__ = (
+        db.Index("ix_dispatch_ready", "available_at", "id",
+                 postgresql_where=completed_at.is_(None)),
+    )
+
+
+class MessagePush(db.Model):
+    """Provider work references a canonical message and immutable recipient ID only."""
+    __tablename__ = "message_push"
+    id = db.Column(db.Integer, primary_key=True)
+    message_id = db.Column(db.String(64), nullable=False)
+    recipient_id = db.Column(db.Integer, nullable=False)
+    provider = db.Column(db.String(8), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    available_at = db.Column(db.DateTime, nullable=False)
+    lease = db.Column(db.String(36))
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    error_class = db.Column(db.String(120))
+    completed_at = db.Column(db.DateTime)
+    __table_args__ = (
+        db.UniqueConstraint("message_id", "recipient_id", "provider", name="uq_message_push_target"),
+        db.Index("ix_message_push_retention", "completed_at", "id",
+                 postgresql_where=completed_at.isnot(None) & lease.is_(None)),
+        db.Index("ix_message_push_ready", "available_at", "id", postgresql_where=completed_at.is_(None)),
+    )

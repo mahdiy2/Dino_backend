@@ -106,6 +106,10 @@ def pending_message_senders(username: str) -> set:
 
 
 def get_unread_summary_map(username: str) -> dict:
+    from app.services.durable_messaging import enabled
+    if enabled():
+        summary = _db_unread_summary(username)
+        return {"total": sum(v["count"] for v in summary.values()), "per_sender": summary}
     _backfill_unread_metadata_from_inbox(username)
     unread_key = _chat_unread_count_key(username)
     try:
@@ -182,6 +186,12 @@ def get_sender_unread_summary(username: str, contact: str) -> dict:
             "message_id": "",
         }
 
+    from app.services.durable_messaging import enabled
+    if enabled():
+        from app.repositories.message_repository import get_private_unread_summary
+        return get_private_unread_summary(username, normalized_contact).get(normalized_contact, {
+            "sender": normalized_contact, "count": 0, "last_type": "text", "last_timestamp": "", "message_id": "",
+        })
     _backfill_unread_metadata_from_inbox(username)
 
     unread_key = _chat_unread_count_key(username)

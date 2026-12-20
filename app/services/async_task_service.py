@@ -330,12 +330,116 @@ def enqueue_task(*, task_type: str, payload: dict, source: str) -> bool:
             task_type,
             source,
             queue_name,
-            exc,
+            type(exc).__name__,
         )
         return False
 
 
+def _durable_worker():
+    # Keep claim fencing during rollback independently of new message acceptance.
+    return any(str(_config(name, False)).strip().lower() in {"1", "true", "yes", "on"}
+               for name in ("DURABLE_MESSAGING", "ASYNC_TASK_RETAIN_CLAIMS"))
+
+
+def _inflight_name():
+    return f"{_queue_name()}:inflight"
+
+
+# Use a unique claim even for identical envelopes. Redis Lua does not undo
+# preceding writes on errors, so always write the destination before removing.
+_CLAIM_READY = """
+local raw = redis.call('LINDEX', KEYS[1], 0)
+if not raw then return false end
+local claim = ARGV[1] .. raw
+redis.call('ZADD', KEYS[2], redis.call('TIME')[1], claim)
+redis.call('LPOP', KEYS[1])
+return claim
+"""
+
+_SETTLE_CLAIM = """
+if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
+if ARGV[2] == 'failed' then
+    redis.call('RPUSH', KEYS[2], ARGV[3])
+elseif ARGV[2] == 'retry' then
+    redis.call('ZADD', KEYS[2], ARGV[4], ARGV[3])
+elseif ARGV[2] ~= 'done' then
+    return redis.error_reply('unknown disposition')
+end
+return redis.call('ZREM', KEYS[1], ARGV[1])
+"""
+
+
+def _claim_ready(timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        claim = redis_client.eval(_CLAIM_READY, 2, _queue_name(), _inflight_name(), uuid.uuid4().hex)
+        if claim is not None:
+            return claim
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(.25, remaining))
+
+
+def _settle_claim(claim, disposition, envelope="", due=0):
+    destination = _retry_queue_name() if disposition == "retry" else _failed_queue_name()
+    return bool(redis_client.eval(_SETTLE_CLAIM, 2, _inflight_name(), destination,
+                                  claim, disposition, envelope, due))
+
+
+def _process_claimed_task(timeout):
+    # A worker death may follow a non-idempotent external effect. Retain the
+    # original in-flight record for reconciliation instead of blindly resending.
+    _promote_due_retry_tasks()
+    claim = _claim_ready(_block_timeout_seconds() if timeout is None else max(0, timeout))
+    if claim is None:
+        return False
+    raw = claim[32:]
+    try:
+        task = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        task = None
+    if (not isinstance(task, dict) or type(task.get("attempt", 0)) is not int or task.get("attempt", 0) < 0
+            or not isinstance(task.get("payload"), dict) or task.get("task_type") not in (
+                TASK_TYPE_ACTIVITY_NOTIFICATION, TASK_TYPE_GROUP_MESSAGE_SIDE_EFFECTS,
+                TASK_TYPE_MODERATION_CLEANUP, TASK_TYPE_MEDIA_POST_PROCESS, TASK_TYPE_WEB_PUSH, TASK_TYPE_APNS)):
+        _settle_claim(claim, "failed", raw)
+        _increment_metric("invalid_envelope_total")
+        return False
+    try:
+        _process_task(task)
+    except Exception as exc:
+        _increment_metric("process_failed_total")
+        _logger().warning("async_task_handler_failed error=%s", type(exc).__name__)
+        if task.get("attempt", 0) >= _max_retries():
+            failed = dict(task, failed_at=datetime.now(timezone.utc).isoformat(), failure_error=type(exc).__name__)
+            if _settle_claim(claim, "failed", json.dumps(failed)):
+                _increment_metric("failed_task_recorded_total")
+        else:
+            retry, due = _retry_envelope(task, exc)
+            # Sorted-set members must remain distinct even with identical
+            # envelopes, failures and clocks. Preserve the logical task ID.
+            retry["retry_claim_id"] = claim[:32].decode("ascii") if isinstance(claim, bytes) else claim[:32]
+            if _settle_claim(claim, "retry", json.dumps(retry), due):
+                _increment_metric("requeued_total")
+    else:
+        if _settle_claim(claim, "done"):
+            _increment_metric("process_success_total")
+            _set_metric("last_processed_task_type", task["task_type"])
+            _set_metric("last_processed_at", datetime.now(timezone.utc).isoformat())
+    return True
+
+
 def process_one_pending_task(*, block_timeout_seconds: int | None = None) -> bool:
+    if _durable_worker():
+        try:
+            return _process_claimed_task(block_timeout_seconds)
+        except Exception as exc:
+            _logger().warning("async_task_claim_or_settlement_failed error=%s", type(exc).__name__)
+            _increment_metric("claim_or_settlement_failed_total")
+            if block_timeout_seconds != 0:
+                time.sleep(.25)
+            return False
     task = _dequeue_task(block_timeout_seconds=block_timeout_seconds)
     if task is None:
         return False
@@ -347,12 +451,12 @@ def process_one_pending_task(*, block_timeout_seconds: int | None = None) -> boo
         _set_metric("last_processed_at", datetime.now(timezone.utc).isoformat())
     except Exception as exc:
         _increment_metric("process_failed_total")
-        _logger().exception(
+        _logger().error(
             "async_task_failed id=%s type=%s attempt=%s error=%s",
             task.get("task_id"),
             task.get("task_type"),
             task.get("attempt", 0),
-            exc,
+            type(exc).__name__,
         )
         _requeue_if_needed(task, exc)
     return True
@@ -387,24 +491,25 @@ def _dequeue_task(*, block_timeout_seconds: int | None):
         _logger().warning(
             "async_task_dequeue_failed queue=%s error=%s",
             queue_name,
-            exc,
+            type(exc).__name__,
         )
         return None
 
     if raw_item is None:
         return None
 
-    if isinstance(raw_item, bytes):
-        raw_item = raw_item.decode("utf-8")
-
     try:
         parsed = json.loads(raw_item)
-    except Exception:
-        _logger().warning("async_task_invalid_json payload=%r", raw_item)
-        return None
-
+    except (ValueError, TypeError, RecursionError):
+        parsed = None
     if not isinstance(parsed, dict):
-        _logger().warning("async_task_invalid_envelope payload=%r", parsed)
+        _logger().warning("async_task_invalid_envelope")
+        _increment_metric("invalid_envelope_total")
+        try:
+            redis_client.rpush(_failed_queue_name(), raw_item)
+        except Exception as exc:
+            _logger().error("async_task_quarantine_failed error=%s", type(exc).__name__)
+            _increment_metric("quarantine_failed_total")
         return None
     return parsed
 
@@ -440,11 +545,7 @@ def _process_task(task: dict):
         apns_service.process_notification_task(payload)
         return
 
-    _logger().warning(
-        "async_task_unknown_type id=%s type=%s",
-        task.get("task_id"),
-        task_type,
-    )
+    _logger().warning("async_task_unknown_type")
 
 
 def _handle_activity_notification(payload: dict):
@@ -488,6 +589,15 @@ def _handle_media_post_process(payload: dict):
     )
 
 
+def _retry_envelope(task, error):
+    attempt = int(task.get("attempt", 0)) + 1
+    delay = _retry_delay_seconds(attempt)
+    due = time.time() + delay
+    return dict(task, attempt=attempt, last_error=type(error).__name__,
+                last_error_at=datetime.now(timezone.utc).isoformat(), retry_delay_seconds=delay,
+                retry_due_at=datetime.fromtimestamp(due, tz=timezone.utc).isoformat()), due
+
+
 def _requeue_if_needed(task: dict, error: Exception):
     attempt = int(task.get("attempt", 0))
     if attempt >= _max_retries():
@@ -496,26 +606,16 @@ def _requeue_if_needed(task: dict, error: Exception):
             task.get("task_id"),
             task.get("task_type"),
             attempt,
-            error,
+            type(error).__name__,
         )
         _increment_metric("dropped_total")
         _record_failed_task(task, error)
         return
 
-    next_task = dict(task)
-    next_attempt = attempt + 1
-    next_task["attempt"] = next_attempt
-    next_task["last_error"] = str(error)
-    next_task["last_error_at"] = datetime.now(timezone.utc).isoformat()
-    retry_delay_seconds = _retry_delay_seconds(next_attempt)
-    next_task["retry_delay_seconds"] = retry_delay_seconds
-    next_task["retry_due_at"] = datetime.fromtimestamp(
-        time.time() + retry_delay_seconds,
-        tz=timezone.utc,
-    ).isoformat()
-
+    next_task, retry_due_epoch = _retry_envelope(task, error)
+    next_attempt = next_task["attempt"]
+    retry_delay_seconds = next_task["retry_delay_seconds"]
     retry_queue_name = _retry_queue_name()
-    retry_due_epoch = time.time() + retry_delay_seconds
     serialized_task = json.dumps(next_task)
     try:
         redis_client.zadd(retry_queue_name, {serialized_task: retry_due_epoch})
@@ -536,7 +636,7 @@ def _requeue_if_needed(task: dict, error: Exception):
             task.get("task_id"),
             task.get("task_type"),
             retry_queue_name,
-            exc,
+            type(exc).__name__,
         )
         try:
             redis_client.rpush(queue_name, serialized_task)
@@ -547,7 +647,7 @@ def _requeue_if_needed(task: dict, error: Exception):
                 task.get("task_id"),
                 task.get("task_type"),
                 queue_name,
-                push_exc,
+                type(push_exc).__name__,
             )
             _increment_metric("dropped_total")
             _record_failed_task(next_task, push_exc)
@@ -570,11 +670,36 @@ def _retry_delay_seconds(next_attempt: int) -> float:
     return min(delay, _retry_backoff_max_seconds())
 
 
+# Redis scripts do not roll back a failed command. Append first so a wrong
+# destination type or rejected write cannot remove the delayed task.
+_PROMOTE_RETRIES = """
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+for _, envelope in ipairs(due) do
+    redis.call('RPUSH', KEYS[2], envelope)
+    redis.call('ZREM', KEYS[1], envelope)
+end
+return #due
+"""
+
+
 def _promote_due_retry_tasks(*, max_items: int = 100):
     max_items = max(1, int(max_items))
     retry_queue_name = _retry_queue_name()
     primary_queue_name = _queue_name()
     now_epoch = time.time()
+
+    if _durable_worker():
+        try:
+            promoted = redis_client.eval(_PROMOTE_RETRIES, 2, retry_queue_name,
+                                         primary_queue_name, now_epoch, min(max_items, 100))
+        except Exception as exc:
+            _logger().warning("async_task_retry_promote_failed error=%s", type(exc).__name__)
+            _increment_metric("retry_promote_failed_total")
+            return
+        if promoted:
+            _increment_metric("retry_promoted_total", promoted)
+            _set_metric("retry_queue_depth_last", _retry_queue_depth_safe())
+        return
 
     due_members: list[str] = []
     try:
@@ -604,7 +729,7 @@ def _promote_due_retry_tasks(*, max_items: int = 100):
         _logger().warning(
             "async_task_retry_dequeue_failed queue=%s error=%s",
             retry_queue_name,
-            exc,
+            type(exc).__name__,
         )
         _increment_metric("retry_dequeue_failed_total")
         return
@@ -626,7 +751,7 @@ def _promote_due_retry_tasks(*, max_items: int = 100):
             _logger().warning(
                 "async_task_retry_promote_failed queue=%s error=%s",
                 retry_queue_name,
-                exc,
+                type(exc).__name__,
             )
             _increment_metric("retry_promote_failed_total")
 
@@ -639,7 +764,7 @@ def _record_failed_task(task: dict, error: Exception):
     failed_queue_name = _failed_queue_name()
     failed_envelope = dict(task)
     failed_envelope["failed_at"] = datetime.now(timezone.utc).isoformat()
-    failed_envelope["failure_error"] = str(error)
+    failed_envelope["failure_error"] = type(error).__name__
     try:
         redis_client.rpush(failed_queue_name, json.dumps(failed_envelope))
         _increment_metric("failed_task_recorded_total")
@@ -650,7 +775,7 @@ def _record_failed_task(task: dict, error: Exception):
             failed_queue_name,
             task.get("task_id"),
             task.get("task_type"),
-            exc,
+            type(exc).__name__,
         )
 
 
@@ -736,7 +861,7 @@ def record_worker_heartbeat(*, worker_id: str, source: str) -> int:
             "async_task_worker_heartbeat_failed source=%s worker_id=%s error=%s",
             source,
             normalized_worker_id,
-            exc,
+            type(exc).__name__,
         )
         return 0
 

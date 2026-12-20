@@ -52,7 +52,7 @@ def schedule_public_room_message_expiration(
     message_id: str,
     expires_at: datetime,
 ):
-    if app is None or not message_id:
+    if app is None or not message_id or app.config.get("MESSAGING_EXTERNAL_SCHEDULER"):
         return
 
     if expires_at.tzinfo is None:
@@ -115,10 +115,9 @@ def expire_public_room_message(*, group_id: int, message_id: str):
         return False
 
     from app.db import db
-    from app.extensions.extensions import socketio
-    from app.models.chat_message_model import GroupMessage
+    from app.services import durable_messaging
+    from app.models.chat_message_model import GroupMessage, MessageDispatch
     from app.repositories import group_repository
-    from app.services import message_service
 
     try:
         normalized_group_id = int(group_id)
@@ -134,7 +133,7 @@ def expire_public_room_message(*, group_id: int, message_id: str):
             group_id=normalized_group_id,
             message_id=message_id,
         )
-        .first()
+        .with_for_update().first()
     )
     if row is None:
         return False
@@ -151,7 +150,29 @@ def expire_public_room_message(*, group_id: int, message_id: str):
 
     row.deleted_for_everyone = True
     row.deleted_at = now_utc.replace(tzinfo=None)
+    durable = durable_messaging.enabled()
+    if durable:
+        # Expiration supersedes any outstanding delivery of the same message.
+        # Revoke the old lease atomically so its worker cannot complete this job.
+        job = MessageDispatch.query.filter_by(message_id=message_id).with_for_update().first()
+        if job is None:
+            job = MessageDispatch(message_id=message_id)
+            db.session.add(job)
+        job.kind = "expiry"
+        job.lease = job.completed_at = job.error_class = None
+        job.created_at = job.available_at = row.deleted_at
+        job.attempts = 0
     db.session.commit()
+    if not durable:
+        publish_expiry(normalized_group_id, message_id, now_utc,
+                       rooms=durable_messaging.group_rooms(message_id, normalized_group_id))
+    return True
+
+
+def publish_expiry(normalized_group_id, message_id, now_utc, *, rooms=None):
+    from app.db import db
+    from app.extensions.extensions import socketio
+    from app.repositories import group_repository, message_repository
 
     payload = {
         "group_id": normalized_group_id,
@@ -160,22 +181,11 @@ def expire_public_room_message(*, group_id: int, message_id: str):
         "deleted_at": _format_iso_datetime(now_utc),
         "reason": "expired",
     }
-    socketio.emit("group_message_deleted", payload, room=f"group_{normalized_group_id}")
-
-    member_usernames = group_repository.get_group_member_usernames(normalized_group_id)
-    for member_username in member_usernames:
-        message_service.mark_group_message_deleted(
-            username=member_username,
-            group_id=normalized_group_id,
-            message_id=message_id,
-        )
-        message_service.queue_message_deletion_event(
-            member_username,
-            "group_message_deleted",
-            payload,
-        )
-
-    message_service.delete_message_metadata(message_id)
+    member_usernames = list(rooms) if rooms is not None else list(group_repository.get_group_member_usernames(normalized_group_id))
+    db.session.commit()
+    for room in rooms.values() if rooms is not None else [f"group_{normalized_group_id}"]:
+        socketio.emit("group_message_deleted", payload, room=room)
+    message_repository.cache_group_expiry(member_usernames, normalized_group_id, message_id, payload, rooms=rooms)
     return True
 
 
@@ -240,3 +250,28 @@ def bootstrap_public_room_message_expirations(app):
             message_id=row.message_id,
             expires_at=expires_at,
         )
+
+def expire_due_batch(limit=100):
+    """Sweep committed deadlines, including pre-expiry-column public messages."""
+    from sqlalchemy import and_, or_
+    from app.db import db
+    from app.models.chat_message_model import GroupMessage
+    from app.models.group_model import Group
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    due = (db.session.query(GroupMessage.group_id, GroupMessage.message_id)
+           .join(Group, Group.id == GroupMessage.group_id)
+           .filter(Group.is_public_room.is_(True), GroupMessage.deleted_for_everyone.is_(False),
+                   or_(GroupMessage.expires_at <= now,
+                       and_(GroupMessage.expires_at.is_(None),
+                            GroupMessage.timestamp <= now - timedelta(seconds=PUBLIC_ROOM_MESSAGE_TTL_SECONDS))))
+           .order_by(GroupMessage.expires_at, GroupMessage.id)
+           .limit(max(1, min(500, limit))).all())
+    db.session.remove()
+    count = 0
+    for gid, mid in due:
+        try:
+            count += int(expire_public_room_message(group_id=gid, message_id=mid))
+        finally:
+            db.session.remove()
+    return count

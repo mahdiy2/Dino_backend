@@ -1,0 +1,39 @@
+groups:
+  - name: dino-messaging
+    rules:
+      - alert: MessagingCollectorStale
+        expr: absent(dino_messaging_sample_unixtime) or time() - dino_messaging_sample_unixtime > 120
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: Check the messaging collector and its database access
+      - alert: MessagingDispatchStalled
+        expr: dino_messaging_oldest_seconds > 300 or dino_messaging_expired_leases > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: Inspect the delivery worker, expired leases and database waits
+      - alert: MessagingBrokerUnavailable
+        expr: dino_messaging_broker_failures > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Check Redis publication and gateway subscriptions before retrying dispatch
+      - alert: MessagingPushStalled
+        expr: dino_messaging_provider_expired > 0 or dino_messaging_provider_expired_leases > 0 or dino_messaging_push_failures > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Check provider worker availability and retry counts
+      - alert: MessagingDatabasePressure
+        expr: dino_messaging_connections / dino_messaging_connection_limit > 0.85 or dino_messaging_lock_waiters > 0
+        for: 3m
+        labels: {severity: warning}
+        annotations:
+          summary: Inspect connection usage, lock waits and idle transactions
+      - alert: MessagingLegacyClaimsStalled
+        expr: dino_messaging_legacy_oldest_claim_seconds > 300 or dino_messaging_legacy_retry_overdue_seconds > 300 or dino_messaging_legacy_failed > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: Check task consumers and reconcile held effects before any retry

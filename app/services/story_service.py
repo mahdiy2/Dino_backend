@@ -2,6 +2,8 @@ from app.services.media_submission_replay import finish_mutation
 import json
 import os
 import time
+import uuid
+from app.services import durable_messaging
 from datetime import datetime, timedelta
 
 from flask import current_app, has_request_context, request
@@ -11,6 +13,8 @@ from sqlalchemy import case, func
 from app.extensions.redis_client import redis_client
 from app.extensions.minio_client import get_minio_client
 from app.models.follow_model import Follow
+from app.models.story_model import Story
+from app.models.chat_message_model import PrivateMessage
 from app.models.profile_model import Profile
 from app.models.user_model import User
 from app.repositories import message_repository, user_repository
@@ -392,6 +396,10 @@ def _send_story_mention_dm(*, sender: User, recipient: User, story):
         attachment=attachment,
         message_type="text",
     )
+    if durable_messaging.enabled():
+        payload["client_message_id"] = f"story-mention:{story.id}"
+        durable_messaging.stage_private(payload, recipient.username)
+        return
     message_repository.push_message_payload(recipient.username, payload)
     message_repository.store_private_message_metadata(payload, recipient.username)
     message_repository.record_conversation_timestamp(
@@ -401,7 +409,7 @@ def _send_story_mention_dm(*, sender: User, recipient: User, story):
     )
 
 
-def _send_story_reply_dm(*, sender: User, recipient: User, story, reply_text: str):
+def _send_story_reply_dm(*, sender: User, recipient: User, story, reply_text: str, operation_id=None):
     normalized_text = reply_text.strip()
     if not normalized_text:
         raise ValueError("reply_text is required")
@@ -425,6 +433,26 @@ def _send_story_reply_dm(*, sender: User, recipient: User, story, reply_text: st
         attachment=attachment,
         message_type="text",
     )
+    if durable_messaging.enabled():
+        payload["client_message_id"] = f"story-reply:{story.id}:{operation_id or uuid.uuid4().hex}"
+        story_id, created = story.id, story.created_at
+
+        def authorize(actor, peer):
+            # The initial feed lookup can race expiry, deletion or unfollow.
+            # Lock only after the canonical sender/recipient locks, through commit.
+            locked = db.session.query(Story.expires_at).filter_by(
+                id=story_id, user_id=peer.id, created_at=created
+            ).with_for_update(read=True).first()
+            following = db.session.query(Follow.id).filter_by(
+                follower_id=actor.id, following_id=peer.id
+            ).with_for_update(read=True).first()
+            if not locked or locked.expires_at <= _utc_now() or not following:
+                raise PermissionError("Story is no longer available")
+
+        return durable_messaging.accept(payload, recipient=recipient.username,
+                                        sender_incarnation=sender.created_at.isoformat(),
+                                        recipient_incarnation=recipient.created_at.isoformat(),
+                                        authorize_private=authorize)
     message_repository.push_message_payload(recipient.username, payload)
     message_repository.store_private_message_metadata(payload, recipient.username)
     message_repository.record_conversation_timestamp(
@@ -610,6 +638,10 @@ def upload_story(*, username: str, file_storage, mention_usernames=None, submiss
             mention_user_ids=allowed_mention_ids,
             auto_commit=False,
         )
+        if allowed_mention_ids and durable_messaging.enabled():
+            db.session.flush()
+            for recipient in User.query.filter(User.id.in_(allowed_mention_ids)).all():
+                _send_story_mention_dm(sender=user, recipient=recipient, story=story)
     except Exception:
         if submission is not None:
             raise
@@ -633,7 +665,8 @@ def upload_story(*, username: str, file_storage, mention_usernames=None, submiss
             recipients = User.query.filter(User.id.in_(allowed_mention_ids)).all()
             for recipient in recipients:
                 try:
-                    _send_story_mention_dm(sender=user, recipient=recipient, story=story)
+                    if not durable_messaging.enabled():
+                        _send_story_mention_dm(sender=user, recipient=recipient, story=story)
                     activity_notification_service.notify_story_mention(
                         actor_username=username,
                         target_username=recipient.username,
@@ -857,10 +890,31 @@ def get_viewers(*, username: str, story_id: int, page: int, limit: int):
     }
 
 
-def reply_to_story(*, username: str, story_id: int, reply_text: str):
+def reply_to_story(*, username: str, story_id: int, reply_text: str, operation_id=None):
+    if operation_id is not None and (not isinstance(operation_id, str)
+                                     or not operation_id.strip() or len(operation_id) > 80):
+        raise ValueError("Invalid story reply operation ID")
     sender = user_repository.get_by_username(username)
     if not sender:
         raise ValueError("User not found")
+
+    if durable_messaging.enabled() and operation_id:
+        # Reconcile a lost ACK even after the story disappears. Never recreate the
+        # story or re-run activity notifications to acknowledge a committed reply.
+        prior = PrivateMessage.query.filter(
+            PrivateMessage.sender_username == username,
+            PrivateMessage.client_message_id == f"story-reply:{story_id}:{operation_id}",
+            PrivateMessage.timestamp >= sender.created_at,
+        ).limit(2).all()
+        if prior:
+            row = prior[0]
+            attachment = message_repository._deserialize_json(row.attachment_json)
+            if (len(prior) != 1 or row.encrypted_key != "story_reply"
+                    or row.encrypted_message != reply_text.strip() or not isinstance(attachment, dict)
+                    or attachment.get("type") != "story_reply" or attachment.get("story_id") != story_id):
+                raise ValueError("Story reply operation ID already used")
+            return dict(story_id=story_id, recipient=row.recipient_username, message="Story reply sent",
+                        message_id=row.message_id, client_message_id=operation_id)
 
     story = get_active_story(int(story_id), now=_utc_now())
     if story is None:
@@ -874,24 +928,36 @@ def reply_to_story(*, username: str, story_id: int, reply_text: str):
     if owner.id == sender.id:
         raise ValueError("You cannot reply to your own story")
 
-    _send_story_reply_dm(
+    accepted = _send_story_reply_dm(
         sender=sender,
         recipient=owner,
         story=story,
         reply_text=reply_text,
+        operation_id=operation_id,
     )
-    activity_notification_service.notify_story_reply(
-        actor_username=sender.username,
-        target_username=owner.username,
-        story_id=story.id,
-        reply_preview=reply_text.strip()[:160],
-    )
-
-    return {
-        "story_id": story.id,
-        "recipient": owner.username,
-        "message": "Story reply sent",
-    }
+    response = {"story_id": story.id, "recipient": owner.username, "message": "Story reply sent"}
+    if accepted:
+        canonical, created = accepted
+        if (canonical.get("message") != reply_text.strip()
+                or (canonical.get("attachment") or {}).get("story_id") != story.id):
+            raise ValueError("Story reply operation ID already used")
+        response["message_id"] = canonical["message_id"]
+        response["client_message_id"] = operation_id
+        if not created:
+            return response
+    try:
+        activity_notification_service.notify_story_reply(
+            actor_username=sender.username,
+            target_username=owner.username,
+            story_id=story.id,
+            reply_preview=reply_text.strip()[:160],
+        )
+    except Exception:
+        if not accepted:
+            raise
+        db.session.rollback()
+        current_app.logger.warning("Story reply activity notification unavailable")
+    return response
 
 
 def run_story_cleanup_loop():
