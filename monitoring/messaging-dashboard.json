@@ -63,6 +63,26 @@
           "expr": "dino_messaging_broker_failures",
           "legendFormat": "broker failures {{instance}}",
           "refId": "E"
+        },
+        {
+          "expr": "dino_messaging_pending_private",
+          "legendFormat": "private jobs incl. refresh {{instance}}",
+          "refId": "F"
+        },
+        {
+          "expr": "dino_messaging_pending_group",
+          "legendFormat": "group delivery {{instance}}",
+          "refId": "G"
+        },
+        {
+          "expr": "dino_messaging_pending_group_read",
+          "legendFormat": "group list refresh {{instance}}",
+          "refId": "H"
+        },
+        {
+          "expr": "dino_messaging_pending_expiry",
+          "legendFormat": "expiry {{instance}}",
+          "refId": "I"
         }
       ]
     },

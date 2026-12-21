@@ -94,4 +94,9 @@ def get_contact_public_key(username):
     if not allowed:
         return jsonify({"error": "Not in your contacts"}), 403
 
-    return jsonify({"public_key": user.public_key})
+    result = dict(public_key=user.public_key, recipient_binding=policy_service.recipient_binding(user))
+    if request.args.get("history_floor") == "1":
+        result["history_floor"] = message_repository.private_cache_floor(viewer, user)
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response

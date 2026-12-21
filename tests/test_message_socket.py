@@ -2376,6 +2376,85 @@ class DurableMessagingTests(unittest.TestCase):
             MessageDispatch.query.delete()
             self.db.session.commit()
 
+    def test_group_notification_multicast_preserves_individual_delivery_and_audience(self):
+        from app.services import durable_messaging as delivery
+        from app.models.group_model import GroupMember
+        from app.models.user_model import User
+        gid = self._create_group()
+        with self.app.app_context():
+            carol = User.query.filter_by(username="carol").one()
+            self.db.session.add(GroupMember(group_id=gid, user_id=carol.id))
+            self.db.session.commit()
+        clients = [self._connect(token) for token in (self.alice_token, self.bob_token, self.carol_token)]
+        for client in clients:
+            client.get_received()
+        with self.app.app_context(), patch.object(delivery, "_push"):
+            payload = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b", "carol": "c"}, client_message_id="multicast")
+            delivery.accept(payload)
+            delivery._group(payload["message_id"], lambda: True)
+        for client, key in zip(clients, (None, "b", "c")):
+            events = [event for event in client.get_received() if event["name"] in ("new_group_message", "new_notification")]
+            if key is None:
+                self.assertEqual(events, [])
+                continue
+            self.assertEqual([event["name"] for event in events], ["new_group_message", "new_notification"])
+            self.assertEqual(events[0]["args"][0]["encrypted_key"], key)
+            self.assertEqual(events[1]["args"][0]["message_id"], payload["message_id"])
+
+    def test_slow_group_publish_releases_batch_and_rechecks_remaining_recipients(self):
+        from app.services import durable_messaging as delivery
+        from app.models.group_model import GroupMember
+        from app.models.user_model import User
+        from app.models.chat_message_model import GroupMessageRecipient
+        gid = self._create_group()
+        with self.app.app_context(), patch.object(delivery, "_push"), patch.object(
+                delivery, "_GROUP_PUBLICATION_SECONDS", 0), patch.object(delivery.socketio, "emit") as emit:
+            carol = User.query.filter_by(username="carol").one()
+            self.db.session.add(GroupMember(group_id=gid, user_id=carol.id))
+            self.db.session.commit()
+            for hide in (False, True):
+                payload = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                    encrypted_keys={"alice": "a", "bob": "b", "carol": "c"},
+                    client_message_id=f"budget-{hide}")
+                delivery.accept(payload)
+                mid = payload["message_id"]
+                calls = []
+                def renew():
+                    calls.append(len(emit.call_args_list))
+                    if hide and len(calls) == 2:
+                        later = GroupMessageRecipient.query.filter_by(message_id=mid).order_by(
+                            GroupMessageRecipient.id.desc()).first()
+                        later.delivered_at = datetime.utcnow()
+                        self.db.session.commit()
+                    return True
+                emit.reset_mock()
+                delivery._group(mid, renew)
+                self.assertEqual(calls, [0, 2] if hide else [0, 2, 4])
+                rooms = [c.kwargs["room"] for c in emit.call_args_list if c.args[0] == "new_group_message"]
+                self.assertEqual(len(set(rooms)), 1 if hide else 2)
+
+    def test_group_expiry_during_publish_suppresses_notification_and_push(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import GroupMessage
+        gid = self._create_group()
+        with self.app.app_context(), patch.object(delivery, "_push") as push:
+            payload = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="expiry-during-publish")
+            delivery.accept(payload)
+            now = datetime.utcnow()
+            GroupMessage.query.filter_by(message_id=payload["message_id"]).one().expires_at = now + timedelta(minutes=1)
+            self.db.session.commit()
+            with patch.object(delivery, "datetime", wraps=datetime) as clock, patch.object(
+                    delivery.socketio, "emit") as emit:
+                clock.utcnow.return_value = now
+                def expire(*args, **kwargs):
+                    clock.utcnow.return_value = now + timedelta(minutes=2)
+                emit.side_effect = expire
+                delivery._group(payload["message_id"], lambda: True)
+                self.assertEqual([c.args[0] for c in emit.call_args_list], ["new_group_message"])
+                push.assert_not_called()
+
     def test_final_fanout_rechecks_visibility_after_provider_staging(self):
         from app.services import durable_messaging as delivery
         from app.models.chat_message_model import (PrivateMessage, PrivateMessageUserDelete,
@@ -2483,6 +2562,28 @@ class DurableMessagingTests(unittest.TestCase):
             self.assertEqual(MessageDispatch.query.count(), 2)
             self.assertEqual(PrivateMessage.query.count(), 2)
 
+    def test_new_dispatch_cannot_overwrite_canonical_history_after_job_retention(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import GroupMessage, PrivateMessage, MessageDispatch
+        from sqlalchemy.exc import IntegrityError
+        gid = self._create_group()
+        with self.app.app_context():
+            # Legacy history has no dispatch row to catch an accidental ID collision.
+            private = delivery.repo.build_message_payload("alice", "fixture", "key", client_message_id="old")
+            group = delivery.repo.build_group_message_payload("alice", gid, "fixture",
+                encrypted_keys={"alice": "a", "bob": "b"}, client_message_id="old")
+            delivery.repo._upsert_private_message(private, "bob")
+            delivery.repo._upsert_group_message(group, gid)
+            for original, model, recipient in ((private, PrivateMessage, "bob"), (group, GroupMessage, None)):
+                with self.assertRaises(IntegrityError):
+                    delivery.accept(dict(original, client_message_id="new"), recipient=recipient)
+                row = model.query.filter_by(message_id=original["message_id"]).one()
+                self.assertEqual(row.client_message_id, "old")
+                self.assertEqual(MessageDispatch.query.count(), 0)
+                canonical, created = delivery.accept(original, recipient=recipient)
+                self.assertFalse(created)
+                self.assertEqual(canonical["message_id"], original["message_id"])
+
     def test_private_acceptance_rechecks_identity_blocks_and_duplicate_owner(self):
         from app.services import durable_messaging as delivery
         from app.models.chat_message_model import PrivateMessage, MessageDispatch
@@ -2518,6 +2619,54 @@ class DurableMessagingTests(unittest.TestCase):
                 alice.created_at = original
                 self.db.session.delete(block)
                 self.db.session.commit()
+
+    def test_bound_send_rejects_replacement_and_reconciles_without_resending(self):
+        from app.services.policy_service import recipient_binding, messaging_account
+        from app.models.user_model import User
+        from app.models.chat_message_model import PrivateMessage, MessageDispatch
+        alice = self._connect(self.alice_token)
+        alice.get_received()
+        def submit(data, event="send_bound_message"):
+            alice.emit(event, data)
+            result, = [e["args"][0] for e in alice.get_received()
+                       if e["name"] in ("message_error", "message_sent")]
+            return result
+        with self.app.app_context():
+            users = {u.username: u for u in User.query.all()}
+            binding = recipient_binding(users["bob"])
+            self.assertNotEqual(binding, messaging_account(users["bob"]))
+            body = dict(to="bob", message="cipher", encrypted_key="wrapped", client_message_id="bound",
+                        sender_public_key=users["alice"].public_key, recipient_binding=binding,
+                        recipient_public_key=users["bob"].public_key)
+        with patch.dict(self.app.config, DURABLE_MESSAGING=False):
+            self.assertEqual(submit(body)["code"], "bound_messaging_unavailable")
+            with self.app.app_context():
+                self.assertEqual(PrivateMessage.query.count(), 0)
+                self.assertEqual(MessageDispatch.query.count(), 0)
+        stale = submit(dict(body, recipient_public_key="old", wire_id="prepared-1"))
+        self.assertEqual((stale["code"], stale["wire_id"]), ("stale_recipient_key", "prepared-1"))
+        mid = submit(body)["message_id"]
+        self._replace_bob()
+        self.assertEqual(submit(body)["message_id"], mid)
+        probe = dict(to="bob", client_message_id="bound", reconcile_only=True)
+        self.assertEqual(submit(probe)["message_id"], mid)
+        self.assertEqual(submit(dict(probe, client_message_id="unknown"))["code"], "recipient_unverified")
+        for event in ("send_bound_message", "send_message"):
+            self.assertEqual(submit(dict(body, client_message_id="new"), event)["code"], "recipient_changed")
+        with patch.dict(self.app.config, DURABLE_MESSAGING=False):
+            with patch("app.repositories.message_repository.get_message_reactions", side_effect=AssertionError):
+                for request_body in (probe, body):
+                    ack = submit(request_body)
+                    self.assertEqual(ack["message_id"], mid)
+                    self.assertEqual(set(ack), {"message_id", "client_message_id", "to", "timestamp", "type"})
+            self.assertEqual(submit(dict(probe, to="carol"))["code"], "recipient_unverified")
+            legacy = dict(to="bob", message="cipher", encrypted_key="wrapped", client_message_id="probe",
+                          reconcile_only=True)
+            self.assertEqual(submit(legacy, "send_message")["code"], "recipient_unverified")
+            self.assertEqual(submit(dict(body, client_message_id="rollback"))["code"], "bound_messaging_unavailable")
+        with self.app.app_context():
+            self.assertEqual(PrivateMessage.query.count(), 1)
+            self.assertEqual(MessageDispatch.query.count(), 1)
 
     def test_recipient_rotation_rejects_stale_wire_but_reconciles_committed_retry(self):
         from app.models.chat_message_model import PrivateMessage, MessageDispatch
@@ -2822,6 +2971,115 @@ class DurableMessagingTests(unittest.TestCase):
                 peer.created_at = original
                 self.db.session.commit()
 
+    def test_batched_group_refresh_fences_rearmed_rows_and_retries_broker_failure(self):
+        from app.services import durable_messaging as delivery
+        from app.services.dispatch_broker import BrokerPublishFailed
+        from app.models.user_model import User
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish:
+            refs = [delivery._group_refresh_ref(User.query.filter_by(username=name).one())
+                    for name in ("alice", "bob")]
+            def queue(selected):
+                delivery._queue_refresh("group_read", selected, datetime.utcnow())
+                self.db.session.commit()
+            queue(refs)
+            def rearm(*args, **kwargs):
+                queue(refs[:1])
+            publish.side_effect = rearm
+            self.assertEqual(delivery.drain(), 2)
+            publish.assert_called_once()
+            self.assertEqual(publish.call_args.args, ("groups_updated", {}))
+            self.assertCountEqual(publish.call_args.kwargs["room"], [self._room("alice"), self._room("bob")])
+            self.assertEqual(delivery.dispatch_health()["pending"], 1)
+            queue(refs)
+            publish.side_effect = BrokerPublishFailed()
+            self.assertEqual(delivery.drain(), 2)
+            metrics = delivery.dispatch_health()
+            self.assertEqual(metrics["broker_failures"], 2)
+            self.assertEqual(metrics["pending_group_read"], 2)
+            self.assertEqual(metrics["pending_private"], 0)
+            self.assertEqual(metrics["pending_group"], 0)
+            self.assertEqual(metrics["retrying"], metrics["pending"])
+            self.assertEqual(delivery.drain(), 0)
+
+    def test_group_read_invalidations_coalesce_retry_and_ignore_replacement_accounts(self):
+        from app.services import durable_messaging as delivery
+        from app.services.dispatch_broker import BrokerPublishFailed
+        gid = self._create_group()
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish, patch.object(delivery, "_push"):
+            ids = []
+            for n in range(4):
+                payload = delivery.repo.build_group_message_payload("alice", gid, "cipher",
+                    encrypted_keys={"alice": "a", "bob": "b"}, client_message_id=f"group-read-{n}")
+                delivery.accept(payload)
+                ids.append(payload["message_id"])
+            self.assertEqual(delivery.drain(), 4)
+            publish.reset_mock()
+            for mid in ids[:2]:
+                self.assertEqual(len(delivery.receipts("bob", [mid], True)), 1)
+            first, = delivery.claim()
+            self.assertEqual(len(delivery.receipts("bob", [ids[2]], True)), 1)
+            self.assertFalse(delivery.process(*first))
+            next_job, = delivery.claim()
+            publish.side_effect = BrokerPublishFailed()
+            self.assertFalse(delivery.process(*next_job))
+            publish.reset_mock(side_effect=True)
+            self.assertTrue(delivery.retry_failed(first[0]))
+            self.assertEqual(delivery.drain(), 1)
+            publish.assert_called_once_with("groups_updated", {}, room=self._room("bob"))
+            self.assertEqual(delivery.receipts("bob", ids[:3], True), [])
+            self.assertEqual(delivery.drain(), 0)
+            self.assertEqual(len(delivery.receipts("bob", ids[3:], True)), 1)
+        self._replace_bob()
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish:
+            self.assertEqual(delivery.drain(), 1)
+            publish.assert_not_called()
+
+    def test_read_receipts_refresh_other_devices_without_replaying_messages(self):
+        from app.services import durable_messaging as delivery
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish, patch.object(
+                delivery, "_push") as push:
+            ids = [self.message_service.send_message_with_status(
+                "alice", "bob", "body", "key", client_message_id=f"read-{i}")[0]["message_id"]
+                for i in range(3)]
+            latest, _ = self.message_service.send_message_with_status(
+                "bob", "alice", "body", "key", client_message_id="outgoing")
+            self.assertEqual(delivery.drain(), 4)
+            publish.reset_mock()
+            push.reset_mock()
+            self.assertEqual(len(delivery.receipts("bob", ids, False)), 3)
+            self.assertEqual(delivery.drain(), 0)
+            for batch, count in ((ids[:2], 1), (ids[2:], 0)):
+                self.assertEqual(len(delivery.receipts("bob", batch, True)), len(batch))
+                self.assertEqual(delivery.drain(), 1)
+                updates = [call for call in publish.call_args_list if call.kwargs["room"] == self._room("bob")]
+                self.assertEqual(len(updates), 1)
+                self.assertEqual(updates[0].args[1]["unread_count"], count)
+                self.assertEqual(updates[0].args[1]["timestamp"], latest["timestamp"])
+                self.assertEqual({call.args[0] for call in publish.call_args_list}, {"contacts_updated"})
+                push.assert_not_called()
+                publish.reset_mock()
+                self.assertEqual(delivery.receipts("bob", batch, True), [])
+                self.assertEqual(delivery.drain(), 0)
+
+    def test_read_fences_inflight_snapshot_and_rolls_back_with_dispatch_failure(self):
+        from app.services import durable_messaging as delivery
+        from app.models.chat_message_model import PrivateMessage
+        with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish:
+            payload, _ = self.message_service.send_message_with_status(
+                "alice", "bob", "body", "key", client_message_id="race")
+            mid = payload["message_id"]
+            old, = delivery.claim()
+            with patch.object(delivery, "_refresh_read_contacts", side_effect=RuntimeError):
+                with self.assertRaises(RuntimeError):
+                    delivery.receipts("bob", [mid], True)
+                self.db.session.rollback()
+                self.assertIsNone(PrivateMessage.query.one().seen_at)
+            self.assertEqual(len(delivery.receipts("bob", [mid], True)), 1)
+            self.assertFalse(delivery.process(*old))
+            self.assertEqual(delivery.drain(), 1)
+            self.assertEqual({call.args[0] for call in publish.call_args_list}, {"contacts_updated"})
+            self.assertEqual(delivery.dispatch_health()["pending"], 0)
+
     def test_batch_coalesces_contact_updates_without_coalescing_messages(self):
         from app.services import durable_messaging as delivery
         with self.app.app_context(), patch.object(delivery.socketio, "emit") as publish:
@@ -2932,6 +3190,64 @@ class DurableMessagingTests(unittest.TestCase):
             event, = bob.get_received()
             self.assertEqual(event["name"], "changes_v2")
             self.assertEqual(event["args"][0]["previous"], "saved")
+
+    def test_v2_receipt_auth_checks_locked_account_before_terms(self):
+        from app.models.chat_message_model import PrivateMessage
+        from app.services import policy_service
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        bob.get_received()
+        alice.emit("send_message", dict(to="bob", message="cipher", encrypted_key="key",
+                                        client_message_id="receipt-policy"))
+        mid, = [e["args"][0]["message_id"] for e in alice.get_received() if e["name"] == "message_sent"]
+        data = dict(read=True, message_ids=[mid], sync_v2=True)
+        with patch.dict(os.environ, TERMS_ENFORCEMENT_ENABLED="true"):
+            bob.emit("receipts_v2", data)
+            error, = bob.get_received()
+            self.assertEqual(error["args"][0]["code"], "terms_required")
+            with self.app.app_context():
+                self.assertIsNone(PrivateMessage.query.one().seen_at)
+                from app.models.policy_model import TermsAcceptance
+                from app.models.user_model import User
+                uid = User.query.filter_by(username="bob").one().id
+                def remove_acceptance():
+                    with self.app.app_context():
+                        TermsAcceptance.query.filter_by(user_id=uid, version=policy_service.TERMS_VERSION).delete()
+                        self.db.session.commit()
+                self.addCleanup(remove_acceptance)
+                self.assertTrue(policy_service.accept_terms("bob"))
+            bob.emit("receipts_v2", data)
+            self.assertIn("receipts_confirmed_v2", [e["name"] for e in bob.get_received()])
+        stale, _ = self._replace_bob()
+        stale.get_received()
+        with patch.dict(os.environ, TERMS_ENFORCEMENT_ENABLED="true"):
+            stale.emit("receipts_v2", data)
+            error, = stale.get_received()
+            self.assertEqual(error["args"][0]["code"], "account_unavailable")
+
+    def test_receipt_pressure_leaves_rows_replayable_without_false_confirmation(self):
+        from app.models.chat_message_model import PrivateMessage
+        from app.services import durable_messaging
+        alice = self._connect(self.alice_token)
+        bob = self._connect(self.bob_token)
+        bob.get_received()
+        alice.emit("send_message", dict(to="bob", message="cipher", encrypted_key="key",
+                                        client_message_id="busy-op"))
+        mid, = [e["args"][0]["message_id"] for e in alice.get_received() if e["name"] == "message_sent"]
+        data = dict(read=True, message_ids=[mid], sync_v2=True)
+        with patch("app.socket_events._receipt_slots") as slots, patch.object(durable_messaging, "receipts") as write:
+            slots.acquire.return_value = False
+            bob.emit("receipts_v2", data)
+            write.assert_not_called()
+            slots.release.assert_not_called()
+            response, = bob.get_received()
+            self.assertEqual(response["args"][0]["code"], "receipts_busy")
+        with self.app.app_context():
+            self.assertIsNone(PrivateMessage.query.one().seen_at)
+        bob.emit("receipts_v2", data)
+        self.assertIn("receipts_confirmed_v2", [e["name"] for e in bob.get_received()])
+        with self.app.app_context():
+            self.assertIsNotNone(PrivateMessage.query.one().seen_at)
 
     def test_cursor_receipts_are_scoped_and_do_not_rebroadcast_pending_pages(self):
         from app.models.chat_message_model import PrivateMessage

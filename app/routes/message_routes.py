@@ -89,6 +89,7 @@ def private_history(chat_id):
     return jsonify(
         {
             "chat_id": chat_id,
+            "recipient_binding": payload.get("recipient_binding"),
             "messages": payload["messages"],
             "has_more": payload["has_more"],
             "next_before": payload["next_before"],

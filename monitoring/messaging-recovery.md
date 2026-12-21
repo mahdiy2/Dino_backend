@@ -100,3 +100,54 @@ A busy response means the client should retry with jitter using its unchanged cu
 ### Attachment admission
 
 When durable messaging is enabled, private and group attachments share two processing slots per gateway process. Saturation returns HTTP 503 with Retry-After of two seconds. Retain the staged file, original operation ID and any confirmed upload result. Retry with backoff and the same ID. Check storage latency alongside SQL pool pressure because account and group membership locks are held during upload and receipt commit. Rolling back disables this admission limit. Account and membership checks continue.
+
+### Read receipt fanout
+
+Upgrade all standalone dispatch workers before enabling durable receipt writers.
+A private read can reopen a completed private job or fence an earlier lease.
+Its delivered timestamp suppresses duplicate delivery and push. A group read
+queues a coalesced `group_read` job. Its `groups:` reference identifies an account
+incarnation, not a canonical message. The worker emits only an empty
+`groups_updated` invalidation to that account room. Clients reload authorized
+summaries. Older clients refresh on reconnect or manual refresh.
+
+On rollback keep compatible workers running until the normal queue drain
+checks pass. Older workers cannot interpret `group_read` and will retry it.
+Do not delete those rows or clear leases manually. Monitor broker failures,
+oldest pending age and group-list request volume while ramping up.
+
+### Interpreting dispatch pressure
+
+The dispatch sample reads one SQL snapshot. The Grafana queue panel separates
+private jobs (including rearmed read refreshes), group delivery, group-list
+refreshes and expiry. These gauges count work items. A single group job may
+represent many recipient deliveries. Compare queue age, due work and expired
+leases with the breakdown before changing worker counts. An increase in
+private jobs with live reads warrants a contact snapshot timing comparison.
+The worker batches empty group invalidations for current account rooms and
+checks the lease of each row on completion. A broker failure falls back to
+individual retries. Never clear a lease to reduce the gauge.
+
+For local diagnosis use the disposable tests.benchmark_messaging module with
+--worker-phases. Its inclusive timings overlap, and claim calls include idle
+polls. Use --live-reads --retry-reads to exercise confirmation recovery.
+--lose-first-read-ack suppresses one confirmation in the synthetic client.
+Compare the requested and confirmed read sets with SQL state. A recovered
+timeout or busy response still counts as a pressure signal. The optional
+--uploads workload uses a temporary filesystem sink in place of object
+storage and reconciles exact write counts, bytes and SQL replay receipts.
+None of these probes measure when decrypted content becomes visible.
+
+## Mixed gateway rehearsal
+
+On an isolated development host with the benchmark dependencies, run the following command from the backend checkout.
+
+```bash
+.venv312/bin/python -m tests.benchmark_messaging --external-worker --gunicorn --gateways 2 --users 2 --rollout-probe
+```
+
+This creates disposable SQL and Redis instances. One gateway advertises `bound_private_v1` and `sync_v2` and one has both switches disabled. The offline recipient never connects. Check that the enabled gateway commits before worker startup, the disabled gateway reconciles the original ID from both the full envelope and a probe, and new bound work returns `bound_messaging_unavailable`. The worker starts with the flags off and must drain existing jobs. Retrying the deferred operation twice on the enabled gateway must produce only one more canonical row. Expect two canonical rows, zero pending dispatches, zero delivered and zero seen.
+
+Deploy compatible schema and workers before gateways. Verify every gateway supports reconciliation before releasing clients that depend on it. During rollback retain that gateway code and the worker even with new durable admissions disabled. A client must keep the original operation, peer binding and staged files on a capability mismatch. Never downgrade a bound submission to a username-only send. A missing acknowledgment requires reconciliation under the original operation ID. A successful dispatch alone does not establish device delivery.
+
+The probe covers a flag transition on compatible binaries. It does not certify older binaries, mobile persistence across the transition, provider drains or production configuration.

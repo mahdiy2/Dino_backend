@@ -32,9 +32,13 @@ def accept_terms(username):
     return True
 
 
-def terms_required(username):
+def terms_required(username, *, account_id=None):
     enabled = os.getenv("TERMS_ENFORCEMENT_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
-    return enabled and not terms_status(username)
+    if not enabled:
+        return False
+    if account_id is not None:
+        return db.session.get(TermsAcceptance, (account_id, TERMS_VERSION)) is None
+    return not terms_status(username)
 
 
 def account_digest(username):
@@ -46,6 +50,13 @@ def messaging_account(user):
     """Stable local partition across refresh and key changes, distinct on name reuse."""
     identity = f"dino-messaging-v1:{user.id}:{user.created_at.isoformat(timespec='microseconds')}"
     return hashlib.sha256(identity.encode("ascii")).hexdigest()
+
+
+def recipient_binding(user):
+    """Opaque comparison value for private destinations, independent of key rotation."""
+    secret = current_app.config["JWT_SECRET_KEY"].encode()
+    return hmac.new(secret, b"private-recipient-v1:" + messaging_account(user).encode("ascii"),
+                    hashlib.sha256).hexdigest()
 
 
 def messaging_room(user):

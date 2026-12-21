@@ -77,7 +77,7 @@ class TestApiRoutes(unittest.TestCase):
             self.auth_service.reset_login_rate_limit_state()
             self.db.drop_all()
             self.db.create_all()
-            self.app.config["MEDIA_CONTENT_SNIFFING_ENABLED"] = False
+            self.app.config["MEDIA_CONTENT_SNIFFING_ENABLED"] = True
         self.socket_events._user_sids.clear()
         self.fake_redis.clear()
         uploads_dir = os.path.join(self.app.static_folder, "uploads")
@@ -125,7 +125,7 @@ class TestApiRoutes(unittest.TestCase):
             json={
                 "username": "api_user",
                 "password": "pass123",
-                "public_key": "api_user_pub",
+                "public_key": TEST_RSA_PUBLIC_KEY,
             },
         )
         self.assertEqual(register_response.status_code, 201)
@@ -372,6 +372,7 @@ class TestApiRoutes(unittest.TestCase):
             "This device is blocked and cannot create a new account",
         )
 
+    @patch("app.routes.profile_routes.REFERRAL_FEATURE_ENABLED", True)
     def test_profile_referral_summary_endpoint(self):
         self.client.post(
             "/api/auth/register",
@@ -522,6 +523,7 @@ class TestApiRoutes(unittest.TestCase):
             self.assertIsNotNone(owner_after_five)
             self.assertEqual((owner_after_five.badge or "").strip().lower(), "verified")
 
+    @patch("app.routes.profile_routes.REFERRAL_FEATURE_ENABLED", True)
     def test_profile_referral_summary_excludes_same_device_referrals(self):
         self.client.post(
             "/api/auth/register",
@@ -592,7 +594,7 @@ class TestApiRoutes(unittest.TestCase):
             json={
                 "username": "secure_user",
                 "password": "pass123",
-                "public_key": "secure_user_pub",
+                "public_key": TEST_RSA_PUBLIC_KEY,
             },
         )
         self.assertEqual(register_response.status_code, 201)
@@ -661,7 +663,7 @@ class TestApiRoutes(unittest.TestCase):
             self.assertTrue(is_argon2_hash(admin_user.password_hash))
 
     def test_auth_key_status_reports_server_public_key_presence(self):
-        self._register("alice", public_key="alice_key")
+        self._register("alice")
         headers = self._auth_header("alice")
 
         response = self.client.get("/api/auth/keys/status", headers=headers)
@@ -907,6 +909,7 @@ class TestApiRoutes(unittest.TestCase):
         from flask_jwt_extended import create_access_token
         from app.models.admin_model import AdminUser
         from app.models.post_model import Post
+        from app.services.daily_winner_service import resolve_cycle_end
         from app.models.user_model import User
 
         with self.app.app_context():
@@ -927,7 +930,7 @@ class TestApiRoutes(unittest.TestCase):
                 Post(
                     author_id=author_user.id,
                     text="candidate",
-                    created_at=datetime.utcnow() - timedelta(hours=1),
+                    created_at=resolve_cycle_end() - timedelta(hours=1),
                 )
             )
             self.db.session.commit()
@@ -3660,9 +3663,10 @@ class TestApiRoutes(unittest.TestCase):
             self.assertEqual(comment.score, 1)
 
     def test_contacts_and_public_key_access_control(self):
-        self._register("alice", public_key="alice_key")
-        self._register("bob", public_key="bob_key")
-        self._register("charlie", public_key="charlie_key")
+        self._register("alice")
+        peer_key = self._generated_public_key()
+        self._register("bob", public_key=peer_key)
+        self._register("charlie")
         headers = self._auth_header("alice")
 
         add_contact = self.client.post(
@@ -3682,7 +3686,7 @@ class TestApiRoutes(unittest.TestCase):
             headers=headers,
         )
         self.assertEqual(bob_key.status_code, 200)
-        self.assertEqual(bob_key.get_json()["public_key"], "bob_key")
+        self.assertEqual(bob_key.get_json()["public_key"], peer_key)
 
         charlie_key = self.client.get(
             "/api/contacts/charlie/public-key",
@@ -3859,17 +3863,36 @@ class TestApiRoutes(unittest.TestCase):
                 patch.object(message_repository, "get_contact_timestamp_score", side_effect=AssertionError):
             self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
             message_service.send_message_with_status("bob", "alice", "body", "key", client_message_id="op")
-            self.assertEqual(self.client.get(path, headers=headers).status_code, 200)
+            response = self.client.get(path + "?history_floor=1", headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response.headers["Cache-Control"])
+            first = response.get_json()["history_floor"]
+            self.assertEqual(first, message_repository.get_private_message_history("alice", "bob")["messages"][0]["timestamp"])
+            self.assertNotIn("history_floor", self.client.get(path, headers=headers).get_json())
+            original = response.get_json()["recipient_binding"]
+            history = self.client.get("/api/messages/history/private/bob", headers=headers).get_json()
+            self.assertEqual(history["recipient_binding"], original)
             peer = User.query.filter_by(username="bob").one()
+            peer.public_key = self._generated_public_key()
+            self.db.session.commit()
+            self.assertEqual(self.client.get(path, headers=headers).get_json()["recipient_binding"], original)
             peer.created_at = datetime.utcnow() + timedelta(seconds=2)
             self.db.session.commit()
             self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+            from app.repositories import follow_repository
+            viewer = User.query.filter_by(username="alice").one()
+            follow_repository.create_follow(viewer.id, peer.id)
+            current = self.client.get(path + "?history_floor=1", headers=headers).get_json()
+            self.assertGreater(current["history_floor"], first)
+            self.assertNotEqual(current["recipient_binding"], original)
+            follow_repository.delete_follow(viewer.id, peer.id)
         with patch.object(message_repository, "get_contact_timestamp_score", return_value=1):
             self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
 
     def test_public_key_access_allowed_for_existing_conversation(self):
-        self._register("alice", public_key="alice_key")
-        self._register("charlie", public_key="charlie_key")
+        self._register("alice")
+        peer_key = self._generated_public_key()
+        self._register("charlie", public_key=peer_key)
         alice_headers = self._auth_header("alice")
 
         with self.app.app_context():
@@ -3887,7 +3910,7 @@ class TestApiRoutes(unittest.TestCase):
             headers=alice_headers,
         )
         self.assertEqual(charlie_key.status_code, 200)
-        self.assertEqual(charlie_key.get_json()["public_key"], "charlie_key")
+        self.assertEqual(charlie_key.get_json()["public_key"], peer_key)
 
     def test_profile_follow_and_unfollow_flow(self):
         self._register("alice")
@@ -4009,8 +4032,8 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(posts_search.get_json()["total"], 0)
 
     def test_blocked_user_cannot_fetch_public_key(self):
-        self._register("alice", public_key="alice_key")
-        self._register("bob", public_key="bob_key")
+        self._register("alice")
+        self._register("bob")
         alice_headers = self._auth_header("alice")
         bob_headers = self._auth_header("bob")
 

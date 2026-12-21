@@ -137,6 +137,13 @@ class PostgresDelivery(unittest.TestCase):
         write("DELETE FROM private_messages WHERE message_id LIKE 'race-%'")
         self.assertEqual(repo.projected_contacts(owner, 0, 2), (1060, expected[:2]))
         db.session.commit()
+        from app.services.policy_service import recipient_binding
+        def peer_snapshot():
+            viewer = repo.User.query.filter_by(username=owner).populate_existing().one()
+            peer = repo.User.query.filter_by(username="peer0999").populate_existing().one()
+            return recipient_binding(peer), repo.private_cache_floor(viewer, peer)
+        original_binding, old_floor = peer_snapshot()
+        db.session.commit()
         write("DELETE FROM users WHERE username='peer0999'")
         self.assertEqual(repo.projected_contacts(owner, 0, 2), (1059, ["peer1000", "peer0998"]))
         write("""INSERT INTO users(username,password_hash,public_key,created_at,is_suspended)
@@ -144,6 +151,9 @@ class PostgresDelivery(unittest.TestCase):
                  INSERT INTO follows(follower_id,following_id,created_at)
                  SELECT u.id,v.id,now() FROM users u,users v
                  WHERE u.username='peer0000' AND v.username='peer0999'""")
+        replacement_binding, empty_floor = peer_snapshot()
+        self.assertNotEqual(original_binding, replacement_binding)
+        self.assertGreater(empty_floor, old_floor)
         self.assertEqual(repo.projected_contacts(owner, 999, 1), (1060, ["peer0999"]))
         self.assertEqual(repo.projected_contacts("peer0999", 0, 1), (0, []))
         for flag in (False, True):
@@ -157,6 +167,7 @@ class PostgresDelivery(unittest.TestCase):
         write("""INSERT INTO private_messages(message_id,sender_username,recipient_username,
                             message_type,timestamp,deleted_for_everyone)
                  VALUES ('replacement','peer0999','peer0000','text','2026-04-01',false)""")
+        self.assertEqual(peer_snapshot(), (replacement_binding, "2026-04-01T00:00:00.000000Z"))
         self.assertEqual(repo.projected_unread(owner, "peer0999")["peer0999"]["count"], 1)
         db.session.commit()
         verify(conn)
@@ -266,16 +277,18 @@ class PostgresDelivery(unittest.TestCase):
                 sign.assert_called_once()
             db.session.rollback()
 
+            binding = delivery.policy_service.recipient_binding(User.query.filter_by(username="bob").one())
             def send(n):
                 with app.app_context():
                     payload = delivery.repo.build_message_payload("alice","cipher","b",client_message_id=str(n))
-                    return delivery.accept(payload,recipient="bob")[0]["message_id"]
+                    return delivery.accept(payload,recipient="bob", recipient_binding=binding, recipient_key="key")[0]["message_id"]
 
             original_private = delivery.stage_private
             def check_private_locks(*args, **kwargs):
                 for statement in (
                     "UPDATE users SET is_suspended=true WHERE username='alice'",
                     "UPDATE users SET public_key='rotated' WHERE username='bob'",
+                    "DELETE FROM users WHERE username='bob'",
                     "INSERT INTO blocks(blocker_id, blocked_id, created_at) VALUES (2,1,now())",
                 ):
                     with self.assertRaises(psycopg2.errors.LockNotAvailable), conn, conn.cursor() as cur:
@@ -386,6 +399,9 @@ with app.app_context():
                 replaced.created_at = original
                 db.session.commit()
                 restored = message_sync.page(viewer)["changes"]
+                from app.services.policy_service import recipient_binding
+                self.assertEqual(next(c for c in restored if c["message_id"] == mid)["peer_binding"],
+                                 recipient_binding(replaced))
                 self.assertTrue(any(c["message_id"] == mid and c.get("encrypted_key") for c in restored))
             delivery.receipts("bob", [mid], True)
             db.session.add(MessageReaction(message_id=mid, message_scope="private", username="bob", emoji="👍"))
@@ -474,6 +490,38 @@ with app.app_context():
             repaired = message_sync.page("bob", missing["cursor"])
             self.assertEqual(repaired["changes"][0]["encrypted_key"], "b")
             self.assertEqual(message_sync.page("bob", repaired["cursor"])["changes"], [])
+            # Dispatch holds the parent FOR SHARE before locking recipient rows.
+            # A receipt waiting to set first-seen must leave the child lockable.
+            def first_read():
+                with app.app_context():
+                    return delivery.receipts("bob", [group["message_id"]], True, incarnation=bob_created)
+
+            with ThreadPoolExecutor(1) as readers:
+                with conn, conn.cursor() as cur:
+                    cur.execute("SELECT id FROM group_messages WHERE message_id=%s FOR SHARE", (group["message_id"],))
+                    reading = readers.submit(first_read)
+                    for _ in range(200):
+                        cur.execute("SELECT pg_stat_clear_snapshot()")
+                        cur.execute("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() "
+                                    "= ANY(pg_blocking_pids(pid)))")
+                        if cur.fetchone()[0]:
+                            break
+                        time.sleep(.01)
+                    else:
+                        self.fail("First read did not wait for the group dispatch lock")
+                    cur.execute("SELECT id FROM group_message_recipients WHERE message_id=%s "
+                                "AND recipient_username='bob' FOR SHARE NOWAIT", (group["message_id"],))
+                    self.assertIsNotNone(cur.fetchone())
+                self.assertEqual(len(reading.result(timeout=5)), 1)
+            refresh_job = MessageDispatch.query.filter_by(kind="group_read").one()
+            refresh_job.available_at = datetime(2001, 1, 1)
+            db.session.commit()
+            refresh_claim, = delivery.claim(limit=1)
+            self.assertEqual(refresh_claim[0], refresh_job.id)
+            with patch.object(delivery.socketio, "emit") as fanout:
+                self.assertTrue(delivery.process(*refresh_claim))
+                fanout.assert_called_once_with("groups_updated", {}, room=delivery.policy_service.messaging_room(
+                    User.query.filter_by(username="bob").one()))
             GroupMember.query.filter_by(user_id=User.query.filter_by(username="bob").one().id).delete()
             db.session.commit()
             self.assertTrue(message_sync.page("bob", repaired["cursor"])["changes"][0]["deleted"])
@@ -647,13 +695,19 @@ with app.app_context():
             with conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET is_suspended=true WHERE username='bob'")
             self.assertEqual(delivery.repo.get_private_unread_summary("bob"), {})
+            self.assertIsNone(delivery._contact_snapshot("bob", "alice"))
+            self.assertIsNone(delivery._contact_snapshot("alice", "bob"))
             db.session.commit()
             with conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET is_suspended=false WHERE username='bob'")
             projected = delivery.repo.get_private_unread_summary("bob")
             self.assertEqual(projected["alice"]["count"], expected["alice"]["count"] - 22)
+            snapshots = [delivery._contact_snapshot(*pair) for pair in (("bob", "alice"), ("alice", "bob"))]
             app.config["MESSAGING_UNREAD_PROJECTION"] = False
             self.assertEqual(delivery.repo.get_private_unread_summary("bob"), projected)
+            self.assertEqual(snapshots, [delivery._contact_snapshot(*pair)
+                                         for pair in (("bob", "alice"), ("alice", "bob"))])
+            self.assertEqual(snapshots[0]["unread_count"], projected["alice"]["count"])
             db.session.commit()
             self.check_contacts(conn, url, app)
             # Simulate cache loss on a live local Redis restart. Capture only Socket.IO calls,
@@ -669,6 +723,8 @@ with app.app_context():
                     publisher.init_app(None, client_manager=manager, async_mode="threading")
                     with self.assertRaises(BrokerPublishFailed):
                         publisher.emit("contacts_updated", {"unread_count": 1}, room="fixture")
+                    with self.assertRaises(BrokerPublishFailed), manager.publication_batch():
+                        publisher.emit("groups_updated", {}, room="fixture")
                     with client.pubsub() as subscriber:
                         subscriber.subscribe("flask-socketio")
                         self.assertEqual(subscriber.get_message(timeout=2)["type"], "subscribe")
@@ -677,6 +733,16 @@ with app.app_context():
                         self.assertEqual(wire["event"], "contacts_updated")
                         self.assertEqual(wire["room"], "fixture")
                         self.assertEqual(wire["data"], [{"unread_count": 2}])
+                        with manager.publication_batch():
+                            for index in range(35):
+                                publisher.emit("groups_updated", {"index": index}, room="fixture")
+                        for index in range(35):
+                            wire = json.loads(subscriber.get_message(timeout=2)["data"])
+                            self.assertEqual(wire["data"], [{"index": index}])
+                        with self.assertRaises(ValueError), manager.publication_batch():
+                            publisher.emit("groups_updated", {}, room="fixture")
+                            raise ValueError("aborted before flush")
+                        self.assertIsNone(subscriber.get_message(timeout=.05))
                     with patch.object(manager.redis, "publish", side_effect=redis.exceptions.TimeoutError) as publish:
                         with self.assertRaises(BrokerPublishFailed):
                             publisher.emit("contacts_updated", {"unread_count": 3}, room="fixture")
@@ -849,8 +915,83 @@ with app.app_context():
                                           if call.args[0] == "new_message"], [retry_mid])
                         self.assertFalse(delivery.process(*claim))
                         self.assertEqual(PrivateMessage.query.filter_by(message_id=retry_mid).count(), 1)
+                        # A committed read must refresh the other recipient devices,
+                        # even after the initial delivery worker has completed.
+                        emit.reset_mock()
+                        self.assertEqual(len(delivery.receipts("bob", [retry_mid], True)), 1)
+                        db.session.refresh(job)
+                        self.assertIsNone(job.completed_at)
+                        self.assertEqual(job.attempts, 0)
+                        job.available_at = datetime(2001, 1, 1)
+                        db.session.commit()
+                        refreshed, = delivery.claim(limit=1)
+                        self.assertEqual(refreshed[0], claim[0])
+                        self.assertTrue(delivery.process(*refreshed))
+                        self.assertEqual([call.args[0] for call in emit.call_args_list],
+                                         ["contacts_updated", "contacts_updated"])
+                        self.assertEqual(delivery.receipts("bob", [retry_mid], True), [])
+                        db.session.refresh(job)
+                        self.assertIsNotNone(job.completed_at)
+                        self._rehearse_backfill(client)
             db.session.remove()
             db.engine.dispose()
+
+    def _rehearse_backfill(self, client):
+        import migrate_chat_message_persistence as migration
+        from app.models.chat_message_model import (
+            GroupMessage, GroupMessageRecipient, MessageDispatch, PrivateMessage,
+        )
+
+        repo = migration.repo
+        jobs = MessageDispatch.query.count()
+        private = repo.build_message_payload("alice", "fixture", "wrapped", client_message_id="legacy-p")
+        group = repo.build_group_message_payload("alice", 1, "fixture",
+                encrypted_keys={"bob": "wrapped"}, client_message_id="legacy-g")
+        key = repo._inbox_index_payload_key("bob")
+        mid = private["message_id"]
+        gid = group["message_id"]
+        client.hset(key, mid, json.dumps(private))
+        # A later malformed list item must roll back earlier hash inserts in this batch.
+        legacy = "group_user_inbox:bob:1"
+        client.rpush(legacy, json.dumps(dict(group, group_id=2)))
+        with patch.object(migration, "redis_client", client):
+            with self.assertRaisesRegex(RuntimeError, "Missing canonical"):
+                migration.backfill(verify_only=True)
+            with self.assertRaisesRegex(ValueError, "group scope"):
+                migration.backfill()
+            self.assertIsNone(PrivateMessage.query.filter_by(message_id=mid).first())
+            client.lset(legacy, 0, json.dumps(group))
+            sources = client.hget(key, mid), client.lindex(legacy, 0)
+            self.assertEqual(migration.backfill(), dict(private=1, group=1, recipients=1, checked=2))
+            for verify in (True, False):
+                self.assertEqual(migration.backfill(verify_only=verify),
+                                 dict(private=0, group=0, recipients=0, checked=2))
+            self.assertTrue(sources == (client.hget(key, mid), client.lindex(legacy, 0)))
+            for model, payload in ((PrivateMessage, private), (GroupMessage, group)):
+                row = model.query.filter_by(message_id=payload["message_id"]).one()
+                self.assertEqual(row.timestamp, repo._parse_optional_iso_datetime(payload["timestamp"]))
+            recipient = GroupMessageRecipient.query.filter_by(message_id=gid).one()
+            self.assertEqual(recipient.recipient_username, "bob")
+            self.assertTrue(recipient.encrypted_key == group["encrypted_keys"]["bob"])
+            self.assertEqual(MessageDispatch.query.count(), jobs)
+
+            # The hash above occupies the first slot. A failure on the second
+            # LRANGE page rolls back only the tail of the current SQL batch.
+            records = [repo.build_message_payload("alice", "fixture", "wrapped",
+                       client_message_id=f"resume-{i}") for i in range(201)]
+            inbox = "inbox:bob"
+            client.rpush(inbox, *(json.dumps(row) for row in records), json.dumps(dict(private, to="eve")))
+            with self.assertRaisesRegex(ValueError, "private scope"):
+                migration.backfill()
+            migration.db.session.remove()
+            imported = PrivateMessage.query.filter(PrivateMessage.client_message_id.like("resume-%"))
+            self.assertEqual(imported.count(), 199)
+            client.lset(inbox, -1, json.dumps(private))
+            self.assertEqual(migration.backfill(), dict(private=2, group=0, recipients=0, checked=204))
+            self.assertEqual(migration.backfill(verify_only=True)["checked"], 204)
+            self.assertEqual(imported.count(), 201)
+            self.assertEqual(client.llen(inbox), 202)
+            self.assertEqual(MessageDispatch.query.count(), jobs)
 
 
 if __name__ == "__main__":

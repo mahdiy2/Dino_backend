@@ -165,10 +165,10 @@ def _backfill(verify_only):
                 if verify_only:
                     raise RuntimeError("Missing canonical message")
                 elif group:
-                    repo._upsert_group_message(payload, gid, auto_commit=False)
+                    repo._upsert_group_message(payload, gid, auto_commit=False, insert_only=True)
                     totals["group"] += 1
                 else:
-                    repo._upsert_private_message(payload, owner, auto_commit=False)
+                    repo._upsert_private_message(payload, owner, auto_commit=False, insert_only=True)
                     totals["private"] += 1
             if group:
                 delivery = GroupMessageRecipient.query.filter_by(message_id=mid, recipient_username=owner).first()

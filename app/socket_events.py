@@ -32,6 +32,9 @@ _presence_maintenance_started = False
 _typing_windows = {}
 _sync_lock = threading.Lock()
 _sync_active = set()
+# Bound SQL concurrency before checkout. A saturated gateway must never
+# confirm an uncommitted batch. Clients retain and replay unconfirmed IDs.
+_receipt_slots = threading.BoundedSemaphore(2)
 
 
 def _allow_typing(sid, group_id, typing):
@@ -1072,6 +1075,7 @@ def register_socket_events():
                 "username": username,
                 "messaging_version": 2 if durable_messaging.enabled() else 1,
                 "story_reply_v2": durable_messaging.enabled(),
+                "bound_private_v1": durable_messaging.enabled(),
                 "sync_v2": current_app.config.get("MESSAGING_SYNC_V2", False),
                 "presence": {
                     "heartbeat_interval_seconds": _presence_heartbeat_interval_seconds,
@@ -1284,6 +1288,7 @@ def register_socket_events():
                 emit("message_error", payload)
         return guarded
 
+    @socketio.on("send_bound_message")
     @socketio.on("send_message")
     @retryable_database_errors
     def handle_send_message(data):
@@ -1325,10 +1330,14 @@ def register_socket_events():
             return
 
         def reject_private(error, code):
-            emit("message_error", {
+            error_payload = {
                 "error": error, "code": code, "client_message_id": client_message_id,
                 "to": recipient if isinstance(recipient, str) else None,
-            })
+            }
+            wire_id = data.get("wire_id")
+            if code == "stale_recipient_key" and isinstance(wire_id, str) and 0 < len(wire_id) <= 64:
+                error_payload["wire_id"] = wire_id
+            emit("message_error", error_payload)
 
         if not isinstance(recipient, str) or not recipient.strip() or (
             message_type is not None and not isinstance(message_type, str)
@@ -1338,6 +1347,25 @@ def register_socket_events():
 
         if attachment is not None and not isinstance(attachment, dict):
             reject_private("Invalid attachment payload", "invalid_attachment_payload")
+            return
+
+        bound = (request.event["message"] == "send_bound_message" or
+                 "recipient_binding" in data or "reconcile_only" in data)
+        if bound and (not durable_messaging.enabled() or "reconcile_only" in data or
+                      not data.get("recipient_binding")):
+            # Even a complete wire retry may have lost its ACK just before
+            # rollback. Never route it through the unbound legacy write path.
+            existing = durable_messaging.confirm_private(sender, recipient, client_message_id,
+                                                          session.get("account_created_at"))
+            if existing:
+                emit("message_sent", dict(to=recipient, client_message_id=client_message_id,
+                     message_id=existing["message_id"], timestamp=existing["timestamp"], type=existing["type"]))
+            elif not durable_messaging.enabled() and data.get("recipient_binding") and "reconcile_only" not in data:
+                # A rollback cannot adjudicate a bound send. Leave it retryable
+                # with its original operation and audience until service returns.
+                reject_private("Bound messaging temporarily unavailable", "bound_messaging_unavailable")
+            else:
+                reject_private("Verify the original recipient", "recipient_unverified")
             return
 
         if not durable_messaging.enabled() and "sender_public_key" in data:
@@ -1365,11 +1393,15 @@ def register_socket_events():
                 client_message_id=client_message_id,
                 sender_incarnation=session.get("account_created_at"),
                 sender_key=(data.get("sender_public_key") or "") if (
-                    "sender_public_key" in data or "recipient_public_key" in data) else None,
-                recipient_key=(data.get("recipient_public_key") or "") if "recipient_public_key" in data else None,
+                    bound or "sender_public_key" in data or "recipient_public_key" in data) else None,
+                recipient_binding=data.get("recipient_binding") if bound else None,
+                recipient_key=(data.get("recipient_public_key") or "") if bound or "recipient_public_key" in data else None,
             )
         except durable_messaging.StaleSenderKey:
             reject_private("Encrypted messaging moved to another phone", "stale_sender_key")
+            return
+        except durable_messaging.RecipientChanged:
+            reject_private("Recipient account changed", "recipient_changed")
             return
         except durable_messaging.StaleRecipientKey:
             reject_private("Refresh recipient key", "stale_recipient_key")
@@ -1516,15 +1548,30 @@ def register_socket_events():
                 or not all(isinstance(mid, str) and 0 < len(mid) <= 64 for mid in ids)):
             emit("message_error", {"code": "invalid_receipts"})
             return
-        if reject_unavailable_sender(username):
+        # Only threaded gateways can wait without blocking a cooperative runtime.
+        timeout = 3 if socketio.server.async_mode == "threading" else 0
+        if not _receipt_slots.acquire(timeout=timeout):
+            emit("message_error", {"code": "receipts_busy"})
             return
-        changes = durable_messaging.receipts(username, ids, read, expected_account=session["messaging_account"])
-        if changes is None:
-            emit("message_error", {"error": "Account unavailable", "code": "account_unavailable"})
+        try:
+            changes = durable_messaging.receipts(
+                username, ids, read, expected_account=session.get("messaging_account") or "", require_terms=True)
+            if changes is None:
+                emit("message_error", {"error": "Account unavailable", "code": "account_unavailable"})
+                return
+            routes = durable_messaging.sender_rooms(changes)
+        except durable_messaging.ReceiptTermsRequired:
+            emit("message_error", policy_service.TERMS_REQUIRED)
             return
+        except (OperationalError, PoolTimeout):
+            from app.db import db
+            db.session.rollback()
+            emit("message_error", {"code": "database_unavailable"})
+            return
+        finally:
+            _receipt_slots.release()
         emit("receipts_confirmed_v2", {"read": read, "message_ids": ids, "username": username})
         batches = {}
-        routes = durable_messaging.sender_rooms(changes)
         for mid, sender, group in changes:
             if mid in routes:
                 batches.setdefault((routes[mid], group), []).append(mid)

@@ -18,7 +18,7 @@ class SyncAccountUnavailable(ValueError):
 
 
 def page(account, cursor=None, limit=100, *, expected_account=None):
-    from app.services.policy_service import messaging_account
+    from app.services.policy_service import messaging_account, recipient_binding
     user = User.query.filter_by(username=account, is_suspended=False).populate_existing().with_for_update(read=True).first()
     if not user or (expected_account is not None and messaging_account(user) != expected_account):
         db.session.rollback()
@@ -57,14 +57,15 @@ def page(account, cursor=None, limit=100, *, expected_account=None):
         reactions = repo.get_message_reactions_bulk(ids)
         peer = case((P.sender_username == account, P.recipient_username), else_=P.sender_username)
         # Keep the canonical row so a retired peer cannot turn into a tombstone.
-        private = db.session.query(P, User.id).outerjoin(User, and_(
+        private = db.session.query(P, User.id, User.created_at).outerjoin(User, and_(
             User.username == peer, User.created_at <= P.timestamp,
         )).filter(
             P.message_id.in_(ids), P.deleted_for_everyone.is_(False), P.timestamp >= user.created_at,
             or_(P.sender_username == account, P.recipient_username == account),
             ~db.session.query(PD.id).filter(PD.username == account, PD.message_id == P.message_id).exists(),
         ).all()
-        for row, peer_id in private:
+        for record in private:
+            row, peer_id, _ = record
             mid = row.message_id
             if peer_id is None:
                 # The original peer's key binding no longer exists. Older v2
@@ -75,7 +76,7 @@ def page(account, cursor=None, limit=100, *, expected_account=None):
             if not payload.get("encrypted_key"):
                 changes[mid] = dict(message_id=mid, key_unavailable=True)
                 continue
-            payload.update(to=row.recipient_username, delivered=bool(row.delivered_at), read=bool(row.seen_at))
+            payload.update(peer_binding=recipient_binding(record), to=row.recipient_username, delivered=bool(row.delivered_at), read=bool(row.seen_at))
             changes[mid] = payload
         group = db.session.query(G, R).join(GroupMember, and_(
             GroupMember.group_id == G.group_id, GroupMember.user_id == uid,

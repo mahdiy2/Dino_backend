@@ -132,19 +132,22 @@ def _ensure_stream_has_known_length(stream, size_bytes: int, max_size: int, atta
             spool_max_memory = DEFAULT_STREAM_SPOOL_MAX_MEMORY_BYTES
 
     temp_stream = tempfile.SpooledTemporaryFile(mode="w+b", max_size=spool_max_memory)
-    total_size = 0
-    while True:
-        chunk = stream.read(STREAM_COPY_CHUNK_SIZE)
-        if not chunk:
-            break
-        total_size += len(chunk)
-        if total_size > max_size:
-            temp_stream.close()
-            raise ValueError(_too_large_message(attachment_type, max_size))
-        temp_stream.write(chunk)
+    try:
+        total_size = 0
+        while True:
+            chunk = stream.read(STREAM_COPY_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_size += len(chunk)
+            if total_size > max_size:
+                raise ValueError(_too_large_message(attachment_type, max_size))
+            temp_stream.write(chunk)
 
-    temp_stream.seek(0)
-    return temp_stream, total_size, True
+        temp_stream.seek(0)
+        return temp_stream, total_size, True
+    except BaseException:
+        temp_stream.close()
+        raise
 
 
 def _store_locally(stream, username: str, extension: str, storage_id=None) -> str:
@@ -269,33 +272,6 @@ def upload_message_attachment(username: str, file_storage, upload_scope: str = "
         )
         raise ValueError(f"Unsupported attachment type: {mimetype}")
 
-    if bool(current_app.config.get("MEDIA_CONTENT_SNIFFING_ENABLED", True)):
-        content_validation_error = validate_upload_content(
-            file_storage,
-            mimetype,
-            allowed_categories={"image", "video", "audio"},
-            reject_active_text_payloads=bool(
-                current_app.config.get("MEDIA_CONTENT_REJECT_ACTIVE_TEXT", True)
-            ),
-            enforce_declared_category_match=bool(
-                current_app.config.get("MEDIA_CONTENT_ENFORCE_CATEGORY_MATCH", True)
-            ),
-            sniff_bytes=int(current_app.config.get("MEDIA_CONTENT_SNIFF_BYTES", 2048)),
-        )
-        if content_validation_error is not None:
-            _log_attachment_upload(
-                level="warning",
-                event="rejected_invalid_content",
-                username=username,
-                upload_scope=upload_scope,
-                mimetype=mimetype,
-                duration_ms=elapsed_ms(),
-                reason=content_validation_error,
-            )
-            if content_validation_error in {"unsupported_declared_type", "unsupported_detected_type"}:
-                raise ValueError(f"Unsupported attachment type: {mimetype}")
-            raise ValueError("Invalid attachment content for declared type")
-
     attachment_type = _attachment_type_from_mimetype(mimetype)
     max_size = _max_size_for_type(attachment_type)
     stream, size_bytes = _get_stream_and_length(file_storage)
@@ -341,6 +317,35 @@ def upload_message_attachment(username: str, file_storage, upload_scope: str = "
     use_local_storage = False
 
     try:
+        # Inspect the measured, rewindable stream. Peeking at the original
+        # non-seekable input would consume bytes before the size check and upload.
+        if bool(current_app.config.get("MEDIA_CONTENT_SNIFFING_ENABLED", True)):
+            content_validation_error = validate_upload_content(
+                stream,
+                mimetype,
+                allowed_categories={"image", "video", "audio"},
+                reject_active_text_payloads=bool(
+                    current_app.config.get("MEDIA_CONTENT_REJECT_ACTIVE_TEXT", True)
+                ),
+                enforce_declared_category_match=bool(
+                    current_app.config.get("MEDIA_CONTENT_ENFORCE_CATEGORY_MATCH", True)
+                ),
+                sniff_bytes=int(current_app.config.get("MEDIA_CONTENT_SNIFF_BYTES", 2048)),
+            )
+            if content_validation_error is not None:
+                _log_attachment_upload(
+                    level="warning",
+                    event="rejected_invalid_content",
+                    username=username,
+                    upload_scope=upload_scope,
+                    mimetype=mimetype,
+                    duration_ms=elapsed_ms(),
+                    reason=content_validation_error,
+                )
+                if content_validation_error in {"unsupported_declared_type", "unsupported_detected_type"}:
+                    raise ValueError(f"Unsupported attachment type: {mimetype}")
+                raise ValueError("Invalid attachment content for declared type")
+
         try:
             minio = get_minio_client()
             if not minio.bucket_exists(bucket):
@@ -443,8 +448,11 @@ def send_message_with_status(
     sender_incarnation=None,
     sender_key=None,
     recipient_key=None,
+    recipient_binding=None,
 ):
     from app.services.durable_messaging import accept, enabled
+    if recipient_binding is not None and not enabled():
+        raise ValueError("Bound private messaging unavailable")
     if not enabled():
         sender_user = user_repository.get_by_username(sender)
         recipient_user = user_repository.get_by_username(recipient)
@@ -490,7 +498,7 @@ def send_message_with_status(
     )
     if enabled():
         return accept(payload, recipient=recipient, sender_incarnation=sender_incarnation,
-                      sender_key=sender_key, recipient_key=recipient_key)
+                      sender_key=sender_key, recipient_key=recipient_key, recipient_binding=recipient_binding)
     canonical_payload, created = message_repository.push_message_payload(
         recipient,
         payload,

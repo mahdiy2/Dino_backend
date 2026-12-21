@@ -456,7 +456,7 @@ def _resolve_group_recipient_keys(payload, recipient_usernames=None):
     return resolved
 
 
-def _upsert_private_message(payload, recipient, *, auto_commit=True):
+def _upsert_private_message(payload, recipient, *, auto_commit=True, insert_only=False):
     if not _db_available():
         return
 
@@ -464,7 +464,9 @@ def _upsert_private_message(payload, recipient, *, auto_commit=True):
     if not message_id or not recipient:
         return
 
-    row = PrivateMessage.query.filter_by(message_id=message_id).first()
+    # New durable acceptance must fail closed on a canonical ID collision.
+    # Only the legacy hydration path is allowed to merge a known record.
+    row = None if insert_only else PrivateMessage.query.filter_by(message_id=message_id).first()
     if row is None:
         row = PrivateMessage(message_id=message_id)
         db.session.add(row)
@@ -489,7 +491,7 @@ def _upsert_private_message(payload, recipient, *, auto_commit=True):
         db.session.commit()
 
 
-def _upsert_group_message(payload, group_id, *, auto_commit=True):
+def _upsert_group_message(payload, group_id, *, auto_commit=True, insert_only=False):
     if not _db_available():
         return
 
@@ -497,7 +499,9 @@ def _upsert_group_message(payload, group_id, *, auto_commit=True):
     if not message_id or not group_id:
         return
 
-    row = GroupMessage.query.filter_by(message_id=message_id).first()
+    # New durable acceptance must fail closed on a canonical ID collision.
+    # Only the legacy hydration path is allowed to merge a known record.
+    row = None if insert_only else GroupMessage.query.filter_by(message_id=message_id).first()
     if row is None:
         row = GroupMessage(message_id=message_id)
         db.session.add(row)
@@ -1263,7 +1267,20 @@ def peek_messages_batch(username, limit=100):
 
     rows = _query_private_pending_rows(username, limit=safe_limit)
     reactions = get_message_reactions_bulk([row.message_id for row in rows])
-    return [_private_message_to_payload(row, reactions.get(row.message_id, [])) for row in rows]
+    if not rows:
+        return []
+    from app.services.policy_service import recipient_binding
+    senders = {user.username: user for user in db.session.query(User.id, User.username, User.created_at).filter(
+        User.username.in_({row.sender_username for row in rows}), User.is_suspended.is_(False))}
+    batch = []
+    for row in rows:
+        sender = senders.get(row.sender_username)
+        if sender is None or sender.created_at > row.timestamp:
+            continue
+        payload = _private_message_to_payload(row, reactions.get(row.message_id, []))
+        payload["peer_binding"] = recipient_binding(sender)
+        batch.append(payload)
+    return batch
 
 
 def get_pending_count(username):
@@ -1380,6 +1397,28 @@ def projected_contacts(username, offset, limit):
     return rows[0].total, [row.username for row in rows if row.username is not None]
 
 
+def private_cache_floor(viewer, peer):
+    """Earliest visible canonical timestamp while the caller holds both account locks.
+
+    Avoid exposing registration times. With no visible history, only messages
+    accepted from the current snapshot onward are eligible for cached display.
+    """
+    cutoff = max(viewer.created_at, peer.created_at)
+    hidden = db.session.query(PrivateMessageUserDelete.id).filter(
+        PrivateMessageUserDelete.message_id == PrivateMessage.message_id,
+        PrivateMessageUserDelete.username == viewer.username).exists()
+
+    def first(sender, recipient):
+        return db.session.query(PrivateMessage.timestamp).filter(
+            PrivateMessage.sender_username == sender, PrivateMessage.recipient_username == recipient,
+            PrivateMessage.timestamp >= cutoff, PrivateMessage.deleted_for_everyone.is_(False),
+            ~hidden).order_by(PrivateMessage.timestamp, PrivateMessage.id).limit(1).scalar()
+
+    candidates = (first(viewer.username, peer.username), first(peer.username, viewer.username))
+    return _format_iso_datetime(min((stamp for stamp in candidates if stamp is not None),
+                                    default=max(cutoff, _utc_now_naive())))
+
+
 def visible_contacts(username, contacts):
     """Bound delta eligibility to requested users and their current account lifetimes."""
     from app.models.follow_model import Follow
@@ -1494,10 +1533,16 @@ def get_private_message_history(username, chat_id, limit=50, before_timestamp=No
         )
         .order_by(PrivateMessage.timestamp.desc(), PrivateMessage.id.desc())
     )
-    query = query.filter(db.session.query(User.id).filter(
+    # Read the peer identity in the same SQL snapshot as the authorized rows.
+    # A second lookup could label an old page with a replacement's identity.
+    from sqlalchemy.orm import aliased
+    from app.services.policy_service import recipient_binding
+    peer = aliased(User)
+    query = query.join(peer, and_(
+        peer.username == chat_id, peer.created_at <= PrivateMessage.timestamp,
+        peer.is_suspended.is_(False),
+    )).add_columns(peer.id, peer.created_at).filter(db.session.query(User.id).filter(
         User.username == username, User.created_at <= PrivateMessage.timestamp,
-        User.is_suspended.is_(False)).exists(), db.session.query(User.id).filter(
-        User.username == chat_id, User.created_at <= PrivateMessage.timestamp,
         User.is_suspended.is_(False)).exists())
     if before_dt is not None:
         older = PrivateMessage.timestamp < before_dt
@@ -1505,7 +1550,9 @@ def get_private_message_history(username, chat_id, limit=50, before_timestamp=No
             older = or_(older, and_(PrivateMessage.timestamp == before_dt, PrivateMessage.id < before_id))
         query = query.filter(older)
 
-    rows = query.limit(safe_limit + 1).all()
+    page = query.limit(safe_limit + 1).all()
+    binding = recipient_binding(page[0]) if page else None
+    rows = [row[0] for row in page]
     has_more = len(rows) > safe_limit
     rows = rows[:safe_limit]
     rows.reverse()
@@ -1522,6 +1569,7 @@ def get_private_message_history(username, chat_id, limit=50, before_timestamp=No
     reactions_by_message_id = get_message_reactions_bulk(message_ids)
 
     return {
+        "recipient_binding": binding,
         "messages": [
             _private_message_to_payload_for_viewer(
                 row,
