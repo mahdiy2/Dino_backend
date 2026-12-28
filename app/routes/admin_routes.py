@@ -801,3 +801,53 @@ def admin_update_user_credentials(user_id):
             "changed_fields": changed_fields,
         }
     ), 200
+
+
+@admin_bp.route("/api/announcements", methods=["GET", "POST"])
+@admin_required
+def announcements():
+    from uuid import UUID
+    from app.services.fcm import Campaign, Delivery, enabled
+    if request.method == "GET":
+        results = []
+        for c in Campaign.query.order_by(Campaign.created.desc()).limit(30):
+            stats = db.session.query(Delivery.status, db.func.count()).filter_by(
+                campaign=c.id).group_by(Delivery.status).all()
+            counts = db.session.query(*(db.func.count(getattr(Delivery, field)) for field in
+                ("received", "posted", "opened"))).filter(Delivery.campaign == c.id).one()
+            stats = dict(stats)
+            stats.update(zip(("received", "posted", "opened"), counts))
+            results.append(dict(title=c.title, admin=c.admin, created=c.created.isoformat(),
+                audience=len(c.audience) or "everyone", expanded=c.done, devices=dict(stats)))
+        return jsonify(results)
+    if not enabled():
+        return jsonify(error="FCM disabled"), 503
+    data = request.get_json()
+    if not isinstance(data, dict):
+        return "", 400
+    try:
+        key = str(UUID(str(data.get("id"))))
+    except ValueError:
+        return "", 400
+    if db.session.get(Campaign, key):
+        return jsonify(id=key)
+    title, body = data.get("title"), data.get("body")
+    if any(not isinstance(s, str) or not s.strip() or len(s) > limit
+           for s, limit in [(title, 120), (body, 600)]):
+        return jsonify(error="Invalid title or body"), 400
+    if data.get("everyone") is True and len((title + body).encode("utf-8")) > 1650:
+        return jsonify(error="Public announcement exceeds push size limit"), 400
+    targets = []
+    if data.get("everyone") is not True:
+        names = data.get("users")
+        if not isinstance(names, list) or not 1 <= len(names) <= 500 or not all(isinstance(n, str) for n in names):
+            return jsonify(error="Select one to 500 usernames"), 400
+        targets = [u.id for u in User.query.filter(User.username.in_(names), User.is_suspended.is_(False))]
+        if len(targets) != len(set(names)):
+            return jsonify(error="Unknown or suspended username"), 400
+    admin = User.query.filter_by(username=get_jwt_identity()).one()
+    db.session.add(Campaign(id=key, admin=admin.id, title=title, body=body,
+        audience=targets, urgent=data.get("urgent") is True,
+        upper=db.session.query(db.func.max(User.id)).scalar()))
+    db.session.commit()
+    return jsonify(id=key), 202

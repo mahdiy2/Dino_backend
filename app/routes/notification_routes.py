@@ -16,7 +16,7 @@ from app.routes.web_session import (
     feature_session,
 )
 from app.repositories import user_repository
-from app.services import apns_service, notification_service, web_push_service
+from app.services import fcm, apns_service, notification_service, web_push_service
 
 notification_bp = Blueprint("notifications", __name__)
 
@@ -128,4 +128,55 @@ def manage_apns(installation_id: UUID):
     except IntegrityError:
         db.session.rollback()
         return _push_reply({"error": "Registration changed, retry"}, 409)
+    return "", 204
+
+
+
+
+@notification_bp.route("/fcm/<uuid:installation_id>", methods=["PUT", "DELETE"])
+@jwt_required()
+def manage_fcm(installation_id):
+    from datetime import datetime
+    user = user_repository.get_by_username(get_jwt_identity())
+    if not user or user.is_suspended:
+        return "", 403
+    key = str(installation_id)
+    if request.method == "DELETE":
+        fcm.Device.query.filter_by(id=key, user_id=user.id).delete()
+    else:
+        if not fcm.enabled():
+            return "", 404
+        data = request.get_json(silent=True)
+        token = data.get("deviceToken") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_:.-]{20,2048}", token):
+            return "", 400
+        device = db.session.get(fcm.Device, key)
+        if not device:
+            device = fcm.Device(id=key)
+            db.session.add(device)
+        if device.user_id != user.id:
+            device.registered = datetime.utcnow()
+        device.user_id = user.id
+        device.token = token
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return "", 409
+    return "", 204
+
+
+@notification_bp.post("/fcm/<uuid:installation_id>/events/<int:delivery_id>/<stage>")
+@jwt_required()
+def fcm_event(installation_id, delivery_id, stage):
+    from datetime import datetime
+    if stage not in ("received", "posted", "opened"):
+        return "", 400
+    user = user_repository.get_by_username(get_jwt_identity())
+    if not user or user.is_suspended:
+        return "", 403
+    field = getattr(fcm.Delivery, stage)
+    fcm.Delivery.query.filter_by(id=delivery_id, device=str(installation_id),
+        uid=user.id).filter(field.is_(None)).update({field: datetime.utcnow()})
+    db.session.commit()
     return "", 204

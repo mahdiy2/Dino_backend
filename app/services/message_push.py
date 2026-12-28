@@ -16,7 +16,9 @@ from app.models.user_model import User
 
 
 def stage(mid, timestamp, names):
-    """Join the dispatch worker's transaction before publication. Safe on lease replay."""
+    """Stage durable work in the dispatch transaction before publication."""
+    from app.services import fcm
+    fcm.chat(mid, timestamp, names)
     if not current_app.config.get("MESSAGING_DURABLE_PUSH"):
         return False
     from app.services import apns_service, web_push_service

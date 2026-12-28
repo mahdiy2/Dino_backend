@@ -2,6 +2,13 @@ from app.repositories import block_repository, group_repository, user_repository
 
 
 def enqueue_notification(account, kind, event_id, *, sender=None, group_id=None, canonical=False):
+    if not canonical and kind in ("private", "group"):
+        from app.services import fcm
+        from datetime import datetime
+        if fcm.enabled():
+            fcm.chat(event_id, datetime.utcnow(), [account])
+            from app.db import db
+            db.session.commit()
     from app.services import apns_service, web_push_service
 
     web = web_push_service.enqueue_notification(account, kind, event_id, sender=sender, group_id=group_id, canonical=canonical)

@@ -1,0 +1,45 @@
+BEGIN;
+CREATE TABLE IF NOT EXISTS android_device (
+	id VARCHAR(36) NOT NULL,
+	user_id INTEGER NOT NULL,
+	token VARCHAR(2048) NOT NULL,
+	registered TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+	PRIMARY KEY (id),
+	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
+	UNIQUE (token)
+);
+CREATE INDEX IF NOT EXISTS ix_android_device_user_id ON android_device (user_id);
+CREATE TABLE IF NOT EXISTS android_campaign (
+	id VARCHAR(36) NOT NULL,
+	admin INTEGER NOT NULL,
+	title VARCHAR(120) NOT NULL,
+	body VARCHAR(600) NOT NULL,
+	audience JSON NOT NULL,
+	urgent BOOLEAN,
+	created TIMESTAMP WITHOUT TIME ZONE,
+	cursor INTEGER,
+	upper INTEGER NOT NULL,
+	done BOOLEAN,
+	PRIMARY KEY (id)
+);
+CREATE TABLE IF NOT EXISTS android_delivery (
+	id SERIAL NOT NULL,
+	device VARCHAR(36) NOT NULL,
+	uid INTEGER NOT NULL,
+	ref VARCHAR(80) NOT NULL,
+	campaign VARCHAR(36),
+	expires TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+	due TIMESTAMP WITHOUT TIME ZONE,
+	queued TIMESTAMP WITHOUT TIME ZONE,
+	accepted TIMESTAMP WITHOUT TIME ZONE,
+	received TIMESTAMP WITHOUT TIME ZONE,
+	posted TIMESTAMP WITHOUT TIME ZONE,
+	opened TIMESTAMP WITHOUT TIME ZONE,
+	attempts INTEGER,
+	status VARCHAR(32),
+	PRIMARY KEY (id),
+	UNIQUE (device, uid, ref)
+);
+CREATE INDEX IF NOT EXISTS ix_android_delivery_due ON android_delivery (due);
+CREATE INDEX IF NOT EXISTS ix_android_delivery_campaign ON android_delivery (campaign);
+COMMIT;
