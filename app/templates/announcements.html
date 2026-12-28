@@ -1,46 +1,150 @@
-<details style="margin:16px">
-  <summary>Android announcements</summary>
-  <form id="broadcast">
-    <p><input required name="heading" maxlength="120" placeholder="Title"></p>
-    <textarea required name="message" maxlength="600" rows="4" placeholder="Announcement"></textarea>
-    <p><input name="users" placeholder="Usernames, comma-separated">
-    <label><input type="checkbox" name="everyone"> Everyone</label>
-    <label><input type="checkbox" name="urgent"> Urgent</label></p>
-    <button type="button" onclick="previewBroadcast()">Preview</button>
-    <button type="button" onclick="sendBroadcast(true)">Test with one user</button>
-    <button>Send</button>
-    <button type="button" onclick="broadcastHistory()">Refresh history</button>
+<style>
+.compose-grid{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}
+.composer{display:grid;gap:17px}
+.composer label:not(.urgent),dialog label{display:grid;gap:7px}
+.composer textarea{resize:vertical;min-height:106px}
+.flexline{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.composer [hidden],dialog [hidden]{display:none!important}
+.composer h3,.history h3{margin:0}
+.urgent{display:flex;gap:9px;align-items:center}
+.urgent input{width:17px;height:17px;accent-color:var(--mint)}
+.actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.composer .actions{padding-top:16px;border-top:1px solid var(--edge)}
+.preview-surface{padding:24px 14px 40px;background:radial-gradient(ellipse at 10% 110%,#278772,transparent 65%),linear-gradient(130deg,#283f4d,#232342);border-radius:14px;margin-bottom:20px}
+.notice{background:#f3f5f9;color:#19222c;border-radius:20px;padding:15px;box-shadow:0 10px 24px #0002;overflow-wrap:anywhere;font-size:14px;white-space:pre-wrap}
+.notice div{display:flex;align-items:center;gap:7px;font-size:12px;color:#51606e;margin-bottom:10px}
+.notice svg{width:22px;height:22px}.notice strong{display:block;margin-bottom:3px}
+.preview-meta{display:grid;grid-template-columns:auto 1fr;gap:14px;font-size:13px}
+.preview-meta dt{color:var(--muted)}.preview-meta dd{text-align:right;overflow-wrap:anywhere}
+.history table{margin:14px 0 0}.history td:first-child{min-width:170px;max-width:320px;overflow-wrap:anywhere}
+.history td:not(:first-child){white-space:nowrap;font-variant-numeric:tabular-nums}
+.history .muted{margin-top:5px}
+dialog{margin:auto;width:min(440px,94%);box-shadow:0 30px 90px #0008}
+dialog::backdrop{background:#05080dcc}
+#reviewCopy{white-space:pre-wrap;overflow-wrap:anywhere;margin:16px 0;padding:16px;background:var(--bg);border-radius:10px;max-height:36vh;overflow:auto}
+#sendFeedback:not(:empty){padding:12px;color:#ffd69b;font-size:14px}
+@media(max-width:1050px){.compose-grid{grid-template-columns:1fr}}
+</style>
+<div class="compose-grid">
+<form id="broadcast" class="card composer">
+  <h3>New announcement</h3>
+  <label><span class="flexline">Title <span class="muted" id="headingCount"></span></span>
+    <input required name="heading" maxlength="120" placeholder="Give your announcement a title" dir="auto"></label>
+  <label><span class="flexline">Message <span class="muted" id="bodyCount"></span></span>
+    <textarea required name="message" maxlength="600" placeholder="What should people know?" dir="auto"></textarea></label>
+  <label>Audience<select name="audience"><option value="selected">Selected users</option><option value="all">Everyone</option></select></label>
+  <label id="recipients">Usernames<input name="users" placeholder="Separate usernames with commas" autocomplete="off"></label>
+  <label class="urgent"><input type="checkbox" name="urgent"> Urgent delivery</label>
+  <div class="actions"><button type="button" class="secondary" id="testSend">Test with one user</button><button class="primary">Review &amp; send</button></div>
+  <div id="sendFeedback" role="status"></div>
+</form>
+<aside class="card">
+  <h3>Android preview</h3>
+  <div class="preview-surface"><div class="notice"><div>{% include 'admin_mark.html' %}DinoSocial · now</div><strong id="previewTitle" dir="auto"></strong><p id="previewBody" dir="auto"></p></div></div>
+  <dl class="preview-meta"><dt>Audience</dt><dd id="previewAudience"></dd><dt>Priority</dt><dd id="previewPriority"></dd><dt>Opens in</dt><dd>Activity inbox</dd></dl>
+  <p class="muted" style="margin-top:22px" id="audienceHelp"></p>
+</aside>
+</div>
+<div class="card history">
+  <div class="flexline"><h3>Recent announcements</h3><button class="secondary" onclick="broadcastHistory()">Refresh</button></div>
+  <p class="muted">Device counts reflect Firebase acceptance and available app reports. A missing report does not mean delivery failed.</p>
+  <div style="overflow:auto" id="broadcastHistory" aria-live="polite"></div>
+</div>
+<dialog id="sendReview" aria-labelledby="reviewTitle">
+  <form id="reviewForm">
+    <h3 id="reviewTitle"></h3>
+    <div id="reviewCopy" dir="auto"></div>
+    <label id="testTarget">Test username<input id="testName" autocomplete="off"></label>
+    <p class="muted" style="margin:15px 0">This sends a real notification and creates an activity inbox entry.</p>
+    <div class="actions"><button type="button" class="secondary" id="cancelReview">Cancel</button><button class="primary" id="confirmSend">Send</button></div>
   </form>
-  <pre id="broadcastOutput" style="white-space:pre-wrap"></pre>
-</details>
+</dialog>
 <script>
-const broadcastForm = document.getElementById('broadcast');
-const broadcastOutput = document.getElementById('broadcastOutput');
-let pendingBroadcast;
-function previewBroadcast() {
-  broadcastOutput.textContent = broadcastForm.heading.value + '\n' + broadcastForm.message.value;
+const byId = id => document.getElementById(id);
+const composer = byId('broadcast'), fields = composer.elements, review = byId('sendReview');
+let testing = false, inFlight = false, pendingBroadcast;
+function audienceNames(){
+  return [...new Set(fields.users.value.split(',').map(s=>s.trim()).filter(Boolean))];
 }
-async function broadcastHistory() {
-  const response = await api('/api/announcements');
-  broadcastOutput.textContent = JSON.stringify(await response.json(), null, 2);
+function previewBroadcast(){
+  const all = fields.audience.value === 'all', count = audienceNames().length;
+  byId('recipients').hidden = all;
+  byId('headingCount').textContent = fields.heading.value.length+' / 120';
+  byId('bodyCount').textContent = fields.message.value.length+' / 600';
+  byId('previewTitle').textContent = fields.heading.value.trim() || 'Announcement title';
+  byId('previewBody').textContent = fields.message.value.trim() || 'Your message will appear here.';
+  byId('previewAudience').textContent = all ? 'Everyone' : count+' selected';
+  byId('previewPriority').textContent = fields.urgent.checked ? 'Urgent' : 'Normal';
+  byId('audienceHelp').textContent = all ? 'Everyone will receive this announcement. Only include public information.' : 'Test with one user sends only to the username you confirm, regardless of the audience selected here.';
 }
-async function sendBroadcast(test) {
-  if (!broadcastForm.reportValidity()) return;
-  const everyone = !test && broadcastForm.everyone.checked;
-  const users = (test ? prompt('Test username') || '' : broadcastForm.users.value).split(',').map(s=>s.trim()).filter(Boolean);
-  if (test && users.length !== 1) return;
-  previewBroadcast();
-  if (!confirm('Send to ' + (everyone ? 'EVERYONE' : users.join(', ')) + '?\n' + broadcastOutput.textContent)) return;
-  const content = {title:broadcastForm.heading.value, body:broadcastForm.message.value, everyone, users, urgent:broadcastForm.urgent.checked};
-  const fingerprint = JSON.stringify(content);
-  if (pendingBroadcast?.fingerprint !== fingerprint) pendingBroadcast = {fingerprint,id:crypto.randomUUID()};
+async function broadcastHistory(){
+  const root = byId('broadcastHistory');
+  root.textContent = 'Loading history…';
   try {
-    const response = await api('/api/announcements', {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({...content,id:pendingBroadcast.id})});
-    if (!response.ok) { broadcastOutput.textContent = await response.text(); return; }
-    pendingBroadcast = null;
-    if (!test) broadcastForm.reset();
-    await broadcastHistory();
-  } catch { broadcastOutput.textContent = 'Check history before retrying.'; }
+    const response = await api('/api/announcements');
+    if(!response.ok) throw Error();
+    const rows = await response.json();
+    if(!rows.length){root.innerHTML='<div class="empty">No announcements yet.</div>';return;}
+    root.innerHTML='<table><thead><tr><th>Announcement</th><th>Audience</th><th>Accepted</th><th>Received</th><th>Posted</th><th>Opened</th><th>Other results</th></tr></thead><tbody></tbody></table>';
+    for(const entry of rows){
+      const tr = root.querySelector('tbody').insertRow(), d = entry.devices;
+      const title = tr.insertCell();
+      title.textContent = entry.title;
+      const time = document.createElement('div');
+      time.className = 'muted';
+      time.textContent = new Date(entry.created+'Z').toLocaleString()+' · Admin #'+entry.admin;
+      title.append(time);
+      const keys = ['accepted','received','posted','opened'];
+      const other = Object.entries(d).filter(([k])=>!keys.includes(k)).map(([k,v])=>v+' '+k);
+      if(!entry.expanded) other.unshift('Preparing');
+      const audience = entry.audience==='everyone' ? 'Everyone' : entry.audience+(entry.audience===1?' user':' users');
+      for(const value of [audience,...keys.map(k=>d[k]??0),other.join(', ')||'—']) tr.insertCell().textContent=value;
+    }
+  } catch {root.textContent='Unable to load history. Try refreshing.';}
 }
-broadcastForm.onsubmit = e => { e.preventDefault(); sendBroadcast(false); };
+function openReview(test){
+  if(inFlight || !composer.reportValidity()) return;
+  const all = !test && fields.audience.value==='all', names = audienceNames();
+  const feedback = byId('sendFeedback');
+  feedback.textContent='';
+  if(!fields.heading.value.trim() || !fields.message.value.trim()){feedback.textContent='Enter a title and message.';return;}
+  if(!test && !all && (!names.length || names.length>500)){feedback.textContent='Enter 1 to 500 usernames.';fields.users.focus();return;}
+  testing=test;
+  byId('testTarget').hidden=!test;
+  byId('testName').required=test;
+  byId('testName').value=test ? byId('adminUser').textContent : '';
+  byId('reviewTitle').textContent=test?'Test with one user':all?'Send to everyone?':'Review recipients';
+  byId('reviewCopy').textContent=(test||all?'':names.join(', ')+'\n\n')+fields.heading.value+'\n'+fields.message.value;
+  byId('confirmSend').textContent=test?'Send test':all?'Send to everyone':'Send announcement';
+  review.showModal();
+}
+composer.oninput=previewBroadcast;
+composer.onsubmit=e=>{e.preventDefault();openReview(false)};
+byId('testSend').onclick=()=>openReview(true);
+byId('cancelReview').onclick=()=>review.close();
+byId('reviewForm').onsubmit=async e=>{
+  e.preventDefault();
+  if(inFlight)return;
+  const everyone=!testing && fields.audience.value==='all';
+  const users=testing?[byId('testName').value.trim()]:everyone?[]:audienceNames();
+  if(testing && (!users[0] || users[0].includes(','))){byId('testName').focus();return;}
+  const content={title:fields.heading.value,body:fields.message.value,everyone,users,urgent:fields.urgent.checked};
+  const fingerprint=JSON.stringify(content);
+  if(pendingBroadcast?.fingerprint!==fingerprint) pendingBroadcast={fingerprint,id:crypto.randomUUID()};
+  review.close();
+  inFlight=true;
+  const feedback=byId('sendFeedback');
+  feedback.textContent='Sending…';
+  for(const field of fields)field.disabled=true;
+  try {
+    const response=await api('/api/announcements',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...content,id:pendingBroadcast.id})});
+    if(!response.ok){feedback.textContent=(await response.json()).error||'Send failed.';return;}
+    pendingBroadcast=null;
+    feedback.textContent=testing?'Test queued for '+users[0]+'.':'Announcement queued.';
+    if(!testing) composer.reset();
+    await broadcastHistory();
+  } catch {feedback.textContent='Could not confirm the send. Check history before retrying.';}
+  finally {inFlight=false;for(const field of fields)field.disabled=false;previewBroadcast();}
+};
+previewBroadcast();
 </script>

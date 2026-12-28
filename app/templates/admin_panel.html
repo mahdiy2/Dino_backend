@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Admin Panel</title>
+<title>DinoSocial Admin</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh}
@@ -138,29 +138,20 @@ tr:hover{background:#1e293b}
 .confirm-box .btns{display:flex;gap:.8rem;justify-content:center}
 .confirm-box .btns button{padding:.5rem 1.2rem;border-radius:8px;border:none;cursor:pointer;font-size:.88rem}
 </style>
+{% include 'admin_theme.html' %}
 </head>
-<body>
+<body class="console">
 
 <header>
-  <h1>⚙️ Admin Panel</h1>
-  <div class="right">
+  <div class="brand">{% include "admin_mark.html" %}DinoSocial</div>
+  <div class="right" style="order:2">
     <span class="user" id="adminUser"></span>
     <button class="btn-logout" onclick="logout()">Logout</button>
   </div>
-</header>
-{% include 'announcements.html' %}
-
-<div class="tabs">
-  <div class="tab active" data-tab="users" onclick="switchTab('users')">Users</div>
-  <div class="tab" data-tab="posts" onclick="switchTab('posts')">Posts</div>
-  <div class="tab" data-tab="reports" onclick="switchTab('reports')">Reports</div>
-  <div class="tab" data-tab="crash" onclick="switchTab('crash')">Crash Logs</div>
-  <div class="tab" data-tab="updates" onclick="switchTab('updates')">App Updates</div>
-  <div class="tab" data-tab="about" onclick="switchTab('about')">About Us</div>
-</div>
-
+<nav class="tabs"><button class="tab active" data-tab="users" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2 M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0 M16 4q6 3 0 6 M18 14q4 1 4 6"/></svg>Users</button><button class="tab" data-tab="announcements" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3z M9 20q3 3 6 0"/></svg>Announcements</button><button class="tab" data-tab="posts" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16v18H4z M8 8h8M8 12h8M8 16h4"/></svg>Posts</button><button class="tab" data-tab="reports" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V4l8-1 8 3v10l-8-3-8 1"/></svg>Reports</button><button class="tab" data-tab="crash" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l3-9 4 18 2-9h4"/></svg>Crash Logs</button><button class="tab" data-tab="updates" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6"/></svg>App Updates</button><button class="tab" data-tab="about" onclick="switchTab(this.dataset.tab)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 11v6M12 7h.01"/></svg>About Us</button></nav></header>
 <div class="container">
-  <!-- Users Section -->
+  <div class="eyebrow">Administration</div><h1 class="page-title" id="pageTitle">Users</h1>
+  <div class="section" id="sec-announcements">{% include "announcements.html" %}</div>
   <div class="section active" id="sec-users">
     <div class="card">
       <div class="online-users-head">
@@ -500,13 +491,18 @@ function toast(msg, type = 'success') {
     return;
   }
   await loadBadgeCatalog();
-  startOnlineUsersPolling();
-  searchUsers();
+  const target = Array.from(document.querySelectorAll('.tab')).find(t => t.dataset.tab === location.hash.slice(1));
+  switchTab(target?.dataset.tab || 'users');
 })();
 
 // ── Tabs ────────────────────────────────────
 function switchTab(tab) {
   currentTab = tab;
+  const active = document.querySelector('[data-tab="' + tab + '"]');
+  document.getElementById('pageTitle').textContent = active.textContent;
+  active.parentElement.scrollLeft = active.offsetLeft - 16;
+  history.replaceState(null,'','#'+tab);
+  if(tab==='announcements') broadcastHistory();
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
   document.querySelectorAll('.section').forEach(s => s.classList.toggle('active', s.id === 'sec-' + tab));
   if (tab === 'users') {
