@@ -245,6 +245,8 @@ def admin_list_crash_mappings():
 @admin_bp.route("/api/crash-mappings", methods=["POST"])
 @admin_required
 def admin_upload_crash_mapping():
+    # Allow multipart overhead only on the authenticated mapping endpoint.
+    request.max_content_length = crash_log_service.MAX_MAPPING_FILE_SIZE_BYTES + 1024 * 1024
     uploaded_file = request.files.get("mapping_file")
     if uploaded_file is None:
         return jsonify({"error": "mapping_file is required"}), 400
