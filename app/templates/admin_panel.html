@@ -137,6 +137,11 @@ tr:hover{background:#1e293b}
 .confirm-box p{margin-bottom:1.2rem;font-size:.95rem}
 .confirm-box .btns{display:flex;gap:.8rem;justify-content:center}
 .confirm-box .btns button{padding:.5rem 1.2rem;border-radius:8px;border:none;cursor:pointer;font-size:.88rem}
+#createDialog{margin:auto;border:0;max-width:460px;color:inherit}
+#showPasswords{width:auto;vertical-align:middle}
+#createDialog::backdrop{background:rgba(0,0,0,.6)}
+#sec-users .search-bar{flex-wrap:wrap}
+#sec-users .search-bar input{min-width:145px}
 </style>
 {% include 'admin_theme.html' %}
 </head>
@@ -180,6 +185,7 @@ tr:hover{background:#1e293b}
     <div class="search-bar">
       <input type="text" id="userSearch" placeholder="Search users by username…" onkeydown="if(event.key==='Enter')searchUsers()">
       <button onclick="searchUsers()">Search</button>
+      <button onclick="document.getElementById('createDialog').showModal()">Create User</button>
     </div>
     <div id="usersTable"></div>
     <div class="pagination" id="usersPagination"></div>
@@ -390,6 +396,34 @@ tr:hover{background:#1e293b}
 </div>
 
 <!-- Edit Credentials Modal -->
+<dialog class="modal" id="createDialog" aria-labelledby="createTitle">
+  <form id="createForm">
+    <h2 id="createTitle">Create User</h2>
+    <div class="form-group">
+      <label for="newUsername">Username</label>
+      <input id="newUsername" maxlength="80" autocomplete="off" required autofocus>
+    </div>
+    <div class="form-group">
+      <label for="newName">Display name (optional)</label>
+      <input id="newName" maxlength="120" autocomplete="off">
+    </div>
+    <div class="form-group">
+      <label for="newPassword">Password</label>
+      <input id="newPassword" type="password" autocomplete="new-password" required>
+    </div>
+    <div class="form-group">
+      <label for="confirmPassword">Confirm password</label>
+      <input id="confirmPassword" type="password" autocomplete="new-password" required>
+    </div>
+    <label class="form-note"><input type="checkbox" id="showPasswords"> Show passwords</label>
+    <div id="createError" role="alert" style="color:#fca5a5;margin-top:.6rem"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" onclick="this.closest('dialog').close()">Cancel</button>
+      <button type="submit" class="btn btn-success">Create</button>
+    </div>
+  </form>
+</dialog>
+
 <div class="modal-overlay" id="credentialsModal">
   <div class="modal" style="max-width:520px">
     <button class="close-btn" onclick="closeCredentialModal()">&times;</button>
@@ -622,6 +656,57 @@ function renderRecentOnlineUsers(data) {
   html += '</div>';
   container.innerHTML = html;
 }
+
+const createDialog = document.getElementById('createDialog');
+const createForm = document.getElementById('createForm');
+const createError = document.getElementById('createError');
+const createUserFields = createForm.elements;
+
+function updatePasswordVisibility() {
+  createUserFields.newPassword.type = createUserFields.confirmPassword.type =
+    createUserFields.showPasswords.checked ? 'text' : 'password';
+}
+createUserFields.showPasswords.onchange = updatePasswordVisibility;
+createDialog.oncancel = event => {
+  if (createForm.querySelector('[type=submit]').disabled) event.preventDefault();
+};
+createDialog.onclose = () => {
+  createForm.reset();
+  updatePasswordVisibility();
+  createError.textContent = '';
+};
+createForm.onsubmit = async event => {
+  event.preventDefault();
+  if (createUserFields.newPassword.value !== createUserFields.confirmPassword.value) {
+    createError.textContent = 'Passwords do not match.';
+    return;
+  }
+  const payload = {
+    username: createUserFields.newUsername.value.trim(),
+    name: createUserFields.newName.value.trim() || undefined,
+    password: createUserFields.newPassword.value
+  };
+  createError.textContent = '';
+  for (const field of createUserFields) field.disabled = true;
+  try {
+    const res = await api('/api/users', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      createError.textContent = data.error || 'Failed to create user.';
+      return;
+    }
+    createDialog.close();
+    toast('Created @' + data.user.username);
+    document.getElementById('userSearch').value = data.user.username;
+    searchUsers().catch(() => toast('Failed to refresh users', 'error'));
+  } catch {
+    createError.textContent = 'Could not confirm creation. Check the users list before retrying.';
+  } finally {
+    for (const field of createUserFields) field.disabled = false;
+  }
+};
 
 async function searchUsers(page = 1) {
   usersPage = page;

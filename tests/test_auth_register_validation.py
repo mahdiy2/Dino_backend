@@ -29,6 +29,49 @@ class TestAuthRegisterValidation(unittest.TestCase):
             self.db.drop_all()
             self.db.create_all()
 
+    def test_admin_create_user_and_first_login(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from flask_jwt_extended import create_access_token
+        from app.models.admin_model import AdminUser
+        from app.models.profile_model import Profile
+        from app.models.user_model import User
+        from app.services.auth_service import create_admin_managed_user
+
+        url = "/admin/api/users"
+        account = {"username": "new.person", "password": "Validpass9!"}
+        self.assertEqual(self.client.post(url, json=account).status_code, 401)
+        with self.app.app_context():
+            admin = create_admin_managed_user("operator", "Pass1234!")
+            headers = {"Authorization": "Bearer " + create_access_token(identity=admin.username)}
+            self.assertEqual(self.client.post(url, headers=headers, json=account).status_code, 403)
+            self.db.session.add(AdminUser(user_id=admin.id))
+            self.db.session.commit()
+
+        for invalid in [{}, dict(account, username="bad name"), dict(account, password="a")]:
+            self.assertEqual(self.client.post(url, headers=headers, json=invalid).status_code, 400)
+        result = self.client.post(url, headers=headers, json=account)
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assertEqual(self.client.post(url, headers=headers, json=account).status_code, 409)
+        with self.app.app_context():
+            user = User.query.filter_by(username=account["username"]).one()
+            self.assertEqual(result.json, {"user": {"id": user.id, "username": user.username}})
+            self.assertTrue(user.referral_code)
+            self.assertFalse(user.public_key)
+            self.assertNotEqual(user.password_hash, account["password"])
+            self.assertFalse(AdminUser.query.filter_by(user_id=user.id).first())
+            self.assertEqual(Profile.query.filter_by(user_id=user.id).one().name, user.username)
+
+        login = self.client.post("/api/auth/login", json=account)
+        self.assertEqual(login.status_code, 200, login.data)
+        session = {"Authorization": "Bearer " + login.json["access_token"]}
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+        pem = key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        result = self.client.post("/api/auth/keys/replace", headers=session,
+                                  json={"public_key": pem.decode(), "expected_public_key": None})
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertTrue(self.client.get("/api/auth/keys/status", headers=session).json["has_public_key"])
+
     def test_register_rejects_missing_password(self):
         response = self.client.post(
             "/api/auth/register",

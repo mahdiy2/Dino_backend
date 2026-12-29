@@ -271,6 +271,21 @@ def admin_upload_crash_mapping():
 
 # ── Search ───────────────────────────────────────────────────────────
 
+@admin_bp.route("/api/users", methods=["POST"])
+@admin_required
+def admin_create_user():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON body"}), 400
+    try:
+        user = auth_service.create_admin_managed_user(
+            data.get("username"), data.get("password"), data.get("name")
+        )
+    except auth_service.AuthError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+    return jsonify({"user": {"id": user.id, "username": user.username}}), 201
+
+
 @admin_bp.route("/api/users", methods=["GET"])
 @admin_required
 def admin_search_users():

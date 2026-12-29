@@ -5,6 +5,7 @@ import re
 import secrets
 import time
 
+from sqlalchemy.exc import IntegrityError
 from flask import current_app, has_request_context, request
 from flask_jwt_extended import create_access_token, create_refresh_token
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -426,6 +427,15 @@ def _normalize_register_fields(username, password, public_key, name):
     ):
         raise AuthError("Missing fields", status_code=400)
 
+    public_key = public_key.strip()
+    _validate_public_key_format(public_key)
+    username, password, name = _normalize_account_fields(username, password, name)
+    return username, password, public_key, name
+
+
+def _normalize_account_fields(username, password, name):
+    if not _require_non_empty_string(username):
+        raise AuthError("Username is required")
     username = username.strip()
     if not USERNAME_ALLOWED_PATTERN.fullmatch(username):
         raise AuthError(
@@ -433,8 +443,6 @@ def _normalize_register_fields(username, password, public_key, name):
             status_code=400,
         )
 
-    public_key = public_key.strip()
-    _validate_public_key_format(public_key)
     validated_password = _validate_password_strength(password)
 
     resolved_name = username
@@ -443,7 +451,29 @@ def _normalize_register_fields(username, password, public_key, name):
             raise AuthError("Name must be a non-empty string", status_code=400)
         resolved_name = name.strip()
 
-    return username, validated_password, public_key, resolved_name
+    return username, validated_password, resolved_name
+
+
+def create_admin_managed_user(username, password, name=None):
+    username, password, name = _normalize_account_fields(username, password, name)
+    if len(username) > 80 or len(name) > 120:
+        raise AuthError("Username must be at most 80 characters and name at most 120")
+    if user_repository.get_by_username(username):
+        raise AuthError("Username already exists", status_code=409)
+
+    try:
+        return user_repository.create_user(
+            username=username,
+            password_hash=password_security.hash_password(password),
+            public_key="",  # The user's device installs its key on first login.
+            name=name,
+            referral_code=_generate_unique_referral_code(),
+        )
+    except IntegrityError:
+        db.session.rollback()
+        if user_repository.get_by_username(username):
+            raise AuthError("Username already exists", status_code=409) from None
+        raise
 
 
 def register(
