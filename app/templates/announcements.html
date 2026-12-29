@@ -32,6 +32,7 @@ dialog::backdrop{background:#05080dcc}
     <input required name="heading" maxlength="120" placeholder="Give your announcement a title" dir="auto"></label>
   <label><span class="flexline">Message <span class="muted" id="bodyCount"></span></span>
     <textarea required name="message" maxlength="600" placeholder="What should people know?" dir="auto"></textarea></label>
+  <label>Platform<select name="platform"><option value="android">Android</option><option value="ios">iOS</option><option value="all">Android and iOS</option></select></label>
   <label>Audience<select name="audience"><option value="selected">Selected users</option><option value="all">Everyone</option></select></label>
   <label id="recipients">Usernames<input name="users" placeholder="Separate usernames with commas" autocomplete="off"></label>
   <label class="urgent"><input type="checkbox" name="urgent"> Urgent delivery</label>
@@ -39,7 +40,7 @@ dialog::backdrop{background:#05080dcc}
   <div id="sendFeedback" role="status"></div>
 </form>
 <aside class="card">
-  <h3>Android preview</h3>
+  <h3>Notification preview</h3>
   <div class="preview-surface"><div class="notice"><div>{% include 'admin_mark.html' %}DinoSocial · now</div><strong id="previewTitle" dir="auto"></strong><p id="previewBody" dir="auto"></p></div></div>
   <dl class="preview-meta"><dt>Audience</dt><dd id="previewAudience"></dd><dt>Priority</dt><dd id="previewPriority"></dd><dt>Opens in</dt><dd>Activity inbox</dd></dl>
   <p class="muted" style="margin-top:22px" id="audienceHelp"></p>
@@ -47,7 +48,7 @@ dialog::backdrop{background:#05080dcc}
 </div>
 <div class="card history">
   <div class="flexline"><h3>Recent announcements</h3><button class="secondary" onclick="broadcastHistory()">Refresh</button></div>
-  <p class="muted">Device counts reflect Firebase acceptance and available app reports. A missing report does not mean delivery failed.</p>
+  <p class="muted">Device counts reflect provider acceptance and available app reports. A missing report does not mean delivery failed.</p>
   <div style="overflow:auto" id="broadcastHistory" aria-live="polite"></div>
 </div>
 <dialog id="sendReview" aria-labelledby="reviewTitle">
@@ -86,10 +87,10 @@ async function broadcastHistory(){
     const rows = await response.json();
     if(!rows.length){root.innerHTML='<div class="empty">No announcements yet.</div>';return;}
     root.innerHTML='<table><thead><tr><th>Announcement</th><th>Audience</th><th>Accepted</th><th>Received</th><th>Posted</th><th>Opened</th><th>Other results</th></tr></thead><tbody></tbody></table>';
-    for(const entry of rows){
-      const tr = root.querySelector('tbody').insertRow(), d = entry.devices;
+    for(const entry of rows) for(const platform of (entry.platform==='all'?['android','ios']:[entry.platform||'android'])){
+      const tr = root.querySelector('tbody').insertRow(), d = platform==="ios"?entry.ios:entry.devices;
       const title = tr.insertCell();
-      title.textContent = entry.title;
+      title.textContent = (platform==="ios"?"iOS":"Android")+" · "+entry.title;
       const time = document.createElement('div');
       time.className = 'muted';
       time.textContent = new Date(entry.created+'Z').toLocaleString()+' · Admin #'+entry.admin;
@@ -114,7 +115,7 @@ function openReview(test){
   byId('testName').required=test;
   byId('testName').value=test ? byId('adminUser').textContent : '';
   byId('reviewTitle').textContent=test?'Test with one user':all?'Send to everyone?':'Review recipients';
-  byId('reviewCopy').textContent=(test||all?'':names.join(', ')+'\n\n')+fields.heading.value+'\n'+fields.message.value;
+  byId('reviewCopy').textContent=fields.platform.selectedOptions[0].text+'\n'+(test||all?'':names.join(', ')+'\n\n')+fields.heading.value+'\n'+fields.message.value;
   byId('confirmSend').textContent=test?'Send test':all?'Send to everyone':'Send announcement';
   review.showModal();
 }
@@ -128,7 +129,7 @@ byId('reviewForm').onsubmit=async e=>{
   const everyone=!testing && fields.audience.value==='all';
   const users=testing?[byId('testName').value.trim()]:everyone?[]:audienceNames();
   if(testing && (!users[0] || users[0].includes(','))){byId('testName').focus();return;}
-  const content={title:fields.heading.value,body:fields.message.value,everyone,users,urgent:fields.urgent.checked};
+  const content={platform:fields.platform.value,title:fields.heading.value,body:fields.message.value,everyone,users,urgent:fields.urgent.checked};
   const fingerprint=JSON.stringify(content);
   if(pendingBroadcast?.fingerprint!==fingerprint) pendingBroadcast={fingerprint,id:crypto.randomUUID()};
   review.close();

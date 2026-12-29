@@ -5,7 +5,7 @@ def enqueue_notification(account, kind, event_id, *, sender=None, group_id=None,
     if not canonical and kind in ("private", "group"):
         from app.services import fcm
         from datetime import datetime
-        if fcm.enabled():
+        if fcm.enabled() or fcm.apple.outbox_enabled():
             fcm.chat(event_id, datetime.utcnow(), [account])
             from app.db import db
             db.session.commit()

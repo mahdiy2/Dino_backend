@@ -124,3 +124,78 @@ class AndroidDelivery(unittest.TestCase):
         self.assertIsNone(job.opened)
         self.client.post(endpoint, headers=self.headers("bob"))
         self.assertIsNotNone(job.opened)
+
+    @patch.dict(os.environ, APNS_OUTBOX_ENABLED="1", APNS_ENVIRONMENT="sandbox")
+    def test_platform_selection_and_receipts(self):
+        self.register("bob")
+        installation = str(uuid4())
+        path = "/apns/"+installation
+        for env in ["invalid", "sandbox"]:
+            result = self.client.put(path, headers=self.headers("bob"),
+                json=dict(environment=env, deviceToken="ab"*32))
+            self.assertEqual(result.status_code, 400 if env == "invalid" else 204)
+        fcm.apple.register(str(uuid4()), "bob", "cd"*32, "production")
+        for platform in ["android", "ios", "all"]:
+            self.data.update(platform=platform, id=str(uuid4()))
+            response = self.client.post(self.admin, json=self.data, headers=self.headers("alice"))
+            self.assertEqual(response.status_code, 202)
+            fcm.expand()
+            self.assertEqual(fcm.Delivery.query.filter_by(campaign=self.data["id"]).count(), int(platform != "ios"))
+            self.assertEqual(fcm.IosDelivery.query.filter_by(campaign=self.data["id"]).count(), int(platform != "android"))
+        self.assertEqual(fcm.ActivityNotification.query.count(), 3)
+        with patch.object(fcm.apple, "send_device", side_effect=[TimeoutError(), None]) as send:
+            fcm.process(fcm.IosDelivery)
+            retry = fcm.IosDelivery.query.filter_by(attempts=1).one()
+            self.assertIsNotNone(retry.due)
+            fcm.process(fcm.IosDelivery)
+            self.assertEqual(send.call_count, 2)
+        accepted = fcm.IosDelivery.query.filter_by(status="accepted").one()
+        url = f"{path}/events/{accepted.id}/opened"
+        self.client.post(url, headers=self.headers("bob"))
+        self.assertIsNotNone(accepted.opened)
+        self.assertIsNone(db.session.get(fcm.Delivery, accepted.id).opened)
+        history = self.client.get(self.admin, headers=self.headers("alice")).json
+        self.assertEqual(sum(row["ios"]["opened"] for row in history), 1)
+
+    @patch.dict(os.environ, APNS_OUTBOX_ENABLED="1", APNS_ENVIRONMENT="sandbox")
+    def test_ios_message_payload_and_expiry(self):
+        import json
+        fcm.apple.register(str(uuid4()), "bob", "ab"*32)
+        msg = fcm.PrivateMessage(message_id="ios1", sender_username="alice",
+            recipient_username="bob", encrypted_message="v2:cipher", encrypted_key="v2:wrapped")
+        db.session.add(msg)
+        db.session.flush()
+        for _ in range(2):
+            fcm.chat(msg.message_id, msg.timestamp, ["bob"])
+        db.session.commit()
+        job = fcm.IosDelivery.query.one()
+        content = fcm.payload(job, db.session.get(User, 2))
+        thread, raw = fcm.apple.alert(content)
+        body = json.loads(raw)
+        self.assertEqual(body["preview"]["wrapped"], "v2:wrapped")
+        self.assertEqual(body["aps"]["mutable-content"], 1)
+        self.assertNotIn("alice", str(body["aps"]))
+        content[0].update(ciphertext="x"*5000, event_id="ios2")
+        same, smaller = fcm.apple.alert(content)
+        self.assertEqual(thread, same)
+        self.assertNotIn("preview", json.loads(smaller))
+        job.expires = datetime.utcnow()
+        db.session.commit()
+        with patch.object(fcm.apple, "send_device") as send:
+            fcm.process(fcm.IosDelivery)
+            send.assert_not_called()
+        self.assertEqual(job.status, "expired")
+
+    @patch.dict(os.environ, APNS_OUTBOX_ENABLED="1", APNS_ENVIRONMENT="sandbox")
+    def test_invalid_apple_device_does_not_remove_android(self):
+        self.register("bob")
+        fcm.apple.register(str(uuid4()), "bob", "cd"*32)
+        self.data.update(platform="all")
+        self.client.post(self.admin, json=self.data, headers=self.headers("alice"))
+        fcm.expand()
+        with patch.object(fcm.apple, "send_device", side_effect=fcm.apple.InvalidDevice):
+            fcm.process(fcm.IosDelivery)
+        self.assertEqual(fcm.apple.ApnsRegistration.query.count(), 0)
+        self.assertEqual(fcm.Device.query.count(), 1)
+        self.assertIsNone(fcm.IosDelivery.query.one().due)
+        self.assertEqual(fcm.Delivery.query.one().status, "queued")

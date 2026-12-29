@@ -23,7 +23,7 @@ def stage(mid, timestamp, names):
         return False
     from app.services import apns_service, web_push_service
     providers = []
-    if apns_service._configuration():
+    if not apns_service.outbox_enabled() and apns_service._configuration():
         providers.append("apns")
     if web_push_service._sender_config():
         providers.append("web")

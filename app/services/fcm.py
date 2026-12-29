@@ -1,11 +1,13 @@
-"""Transactional Android push outbox. Payloads are rebuilt at delivery time."""
+"""Transactional mobile push outbox. Payloads are rebuilt at delivery time."""
 import json
 import os
 import random
+import time
 from datetime import datetime, timedelta
 
 from sqlalchemy import event
 from app.db import db
+from app.services import apns_service as apple
 from app.models.user_model import User
 from app.models.activity_notification_model import ActivityNotification
 from app.models.chat_message_model import PrivateMessage, GroupMessage, GroupMessageRecipient
@@ -27,6 +29,7 @@ class Device(db.Model):
 class Campaign(db.Model):
     __tablename__ = "android_campaign"
     id = db.Column(db.String(36), primary_key=True)
+    platform = db.Column(db.String(12), default="android", nullable=False)
     admin = db.Column(db.Integer, nullable=False)
     title = db.Column(db.String(120), nullable=False)
     body = db.Column(db.String(600), nullable=False)
@@ -38,8 +41,7 @@ class Campaign(db.Model):
     done = db.Column(db.Boolean, default=False)
 
 
-class Delivery(db.Model):
-    __tablename__ = "android_delivery"
+class DeliveryFields:
     id = db.Column(db.Integer, primary_key=True)
     device = db.Column(db.String(36), nullable=False)
     uid = db.Column(db.Integer, nullable=False)
@@ -54,10 +56,19 @@ class Delivery(db.Model):
     opened = db.Column(db.DateTime)
     attempts = db.Column(db.Integer, default=0)
     status = db.Column(db.String(32), default="queued")
+
+
+class IosDelivery(DeliveryFields, db.Model):
+    __tablename__ = "ios_delivery"
     __table_args__ = (db.UniqueConstraint("device", "uid", "ref"),)
 
 
-def queue(connection, devices, ref, expiry, campaign=None):
+class Delivery(DeliveryFields, db.Model):
+    __tablename__ = "android_delivery"
+    __table_args__ = (db.UniqueConstraint("device", "uid", "ref"),)
+
+
+def queue(connection, devices, ref, expiry, campaign=None, model=Delivery):
     if not devices:
         return
     if connection.dialect.name == "sqlite":
@@ -65,12 +76,23 @@ def queue(connection, devices, ref, expiry, campaign=None):
     else:
         from sqlalchemy.dialects.postgresql import insert
     now = datetime.utcnow()
-    connection.execute(insert(Delivery.__table__).on_conflict_do_nothing(), [
+    connection.execute(insert(model.__table__).on_conflict_do_nothing(), [
         dict(device=d, uid=u, ref=ref, expires=expiry, due=now, campaign=campaign)
         for d, u in devices])
 
 
+def apple_targets(connection, condition):
+    reg = apple.ApnsRegistration
+    return connection.execute(db.select(reg.installation_id, User.id).join(
+        User, User.id == reg.user_id).where(User.username == reg.account, condition, reg.expires_at > int(time.time()),
+        reg.environment == os.getenv("APNS_ENVIRONMENT", "sandbox"))).all()
+
+
 def chat(mid, timestamp, names):
+    if names and apple.outbox_enabled():
+        conn = db.session.connection()
+        queue(conn, apple_targets(conn, User.username.in_(names)), "m:"+mid,
+              timestamp+timedelta(minutes=5), model=IosDelivery)
     if enabled() and names:
         devices = db.session.query(Device.id, Device.user_id).join(User).filter(
             User.username.in_(names), Device.registered <= timestamp).all()
@@ -79,10 +101,15 @@ def chat(mid, timestamp, names):
 
 @event.listens_for(ActivityNotification, "after_insert")
 def activity(mapper, connection, item):
-    if enabled():
+    extra = json.loads(item.extra) if item.kind == "announcement" else {}
+    campaign = extra.get("campaign")
+    platform = extra.get("platform", "all")
+    if apple.outbox_enabled() and platform != "android":
+        queue(connection, apple_targets(connection, User.id == item.recipient_id),
+              "a:"+str(item.id), item.created_at+timedelta(days=1), campaign, IosDelivery)
+    if enabled() and platform != "ios":
         devices = connection.execute(db.select(Device.id, Device.user_id).where(
             Device.user_id == item.recipient_id)).all()
-        campaign = json.loads(item.extra)["campaign"] if item.kind == "announcement" else None
         queue(connection, devices, "a:"+str(item.id), item.created_at+timedelta(days=1), campaign)
 
 
@@ -99,7 +126,7 @@ def expand():
     for user in batch:
         db.session.add(ActivityNotification(recipient_id=user.id, actor_id=c.admin,
             kind="announcement", created_at=c.created, extra=json.dumps(dict(
-                campaign=c.id, post_text_preview=c.title, comment_preview=c.body))))
+                campaign=c.id, platform=c.platform, post_text_preview=c.title, comment_preview=c.body))))
         c.cursor = user.id
     c.done = len(batch) < 200
     db.session.commit()
@@ -176,15 +203,21 @@ def send(token, content, ttl):
     m.send(message)
 
 
-def process():
+def process(model=Delivery):
+    ios = model is IosDelivery
     now = datetime.utcnow()
-    job = Delivery.query.filter(Delivery.due <= now).order_by(Delivery.due).with_for_update(
+    job = model.query.filter(model.due <= now).order_by(model.due).with_for_update(
         skip_locked=True).first()
     if not job:
         db.session.rollback()
         return False
-    device = Device.query.filter_by(id=job.device, user_id=job.uid).first()
     user = db.session.get(User, job.uid)
+    if ios:
+        reg = apple.ApnsRegistration
+        device = user and reg.query.filter_by(installation_id=job.device, account=user.username, user_id=user.id,
+            environment=os.getenv("APNS_ENVIRONMENT", "sandbox")).filter(reg.expires_at > int(time.time())).first()
+    else:
+        device = Device.query.filter_by(id=job.device, user_id=job.uid).first()
     job.attempts += 1
     job.due = None
     job.status = "expired" if job.expires <= now else "skipped"
@@ -192,15 +225,21 @@ def process():
         content = payload(job, user)
         if content:
             try:
-                send(device.token, content, job.expires-now)
+                if ios:
+                    apple.send_device(device, content, job.expires-now)
+                else:
+                    send(device.token, content, job.expires-now)
                 job.status = "accepted"
                 job.accepted = datetime.utcnow()
             except Exception as exc:
                 name = type(exc).__name__
                 job.status = name[:32]
-                if name == "UnregisteredError":
+                if ios and isinstance(exc, apple.InvalidDevice):
+                    reg.query.filter_by(installation_id=device.installation_id, token_digest=device.token_digest,
+                                        expires_at=device.expires_at).delete()
+                elif name == "UnregisteredError":
                     Device.query.filter_by(id=device.id, token=device.token).delete()
-                elif name not in ("InvalidArgumentError", "SenderIdMismatchError") and job.attempts < 12:
+                elif name not in ("InvalidAlert", "InvalidArgumentError", "SenderIdMismatchError") and job.attempts < 12:
                     job.due = min(job.expires, now+timedelta(seconds=random.uniform(.5, 1)
                         * min(1800, 2**job.attempts)))
     db.session.commit()

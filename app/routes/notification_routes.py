@@ -124,7 +124,10 @@ def manage_apns(installation_id: UUID):
     if not isinstance(token, str) or not 2 <= len(token) <= 512 or len(token) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", token):
         return _push_reply({"error": "Invalid APNs device token"}, 400)
     try:
-        apns_service.register(str(installation_id), account, token.lower())
+        environment = data.get("environment")
+        if environment not in (None, "production", "sandbox"):
+            return "", 400
+        apns_service.register(str(installation_id), account, token.lower(), environment)
     except IntegrityError:
         db.session.rollback()
         return _push_reply({"error": "Registration changed, retry"}, 409)
@@ -166,17 +169,19 @@ def manage_fcm(installation_id):
     return "", 204
 
 
+@notification_bp.post("/apns/<uuid:installation_id>/events/<int:delivery_id>/<stage>", defaults={"ios": True})
 @notification_bp.post("/fcm/<uuid:installation_id>/events/<int:delivery_id>/<stage>")
 @jwt_required()
-def fcm_event(installation_id, delivery_id, stage):
+def fcm_event(installation_id, delivery_id, stage, ios=False):
     from datetime import datetime
     if stage not in ("received", "posted", "opened"):
         return "", 400
     user = user_repository.get_by_username(get_jwt_identity())
     if not user or user.is_suspended:
         return "", 403
-    field = getattr(fcm.Delivery, stage)
-    fcm.Delivery.query.filter_by(id=delivery_id, device=str(installation_id),
+    model = fcm.IosDelivery if ios else fcm.Delivery
+    field = getattr(model, stage)
+    model.query.filter_by(id=delivery_id, device=str(installation_id),
         uid=user.id).filter(field.is_(None)).update({field: datetime.utcnow()})
     db.session.commit()
     return "", 204

@@ -807,21 +807,29 @@ def admin_update_user_credentials(user_id):
 @admin_required
 def announcements():
     from uuid import UUID
-    from app.services.fcm import Campaign, Delivery, enabled
+    from app.services.fcm import Campaign, Delivery, IosDelivery, enabled, apple
     if request.method == "GET":
-        results = []
-        for c in Campaign.query.order_by(Campaign.created.desc()).limit(30):
-            stats = db.session.query(Delivery.status, db.func.count()).filter_by(
-                campaign=c.id).group_by(Delivery.status).all()
-            counts = db.session.query(*(db.func.count(getattr(Delivery, field)) for field in
-                ("received", "posted", "opened"))).filter(Delivery.campaign == c.id).one()
-            stats = dict(stats)
-            stats.update(zip(("received", "posted", "opened"), counts))
-            results.append(dict(title=c.title, admin=c.admin, created=c.created.isoformat(),
-                audience=len(c.audience) or "everyone", expanded=c.done, devices=dict(stats)))
+        campaigns = Campaign.query.order_by(Campaign.created.desc()).limit(30).all()
+        def summarize(model):
+            totals = {c.id: {"received": 0, "posted": 0, "opened": 0} for c in campaigns}
+            rows = db.session.query(
+                model.campaign, model.status, db.func.count(),
+                db.func.count(model.received), db.func.count(model.posted), db.func.count(model.opened),
+            ).filter(model.campaign.in_(list(totals))).group_by(model.campaign, model.status)
+            for key, status, count, received, posted, opened in rows:
+                totals[key][status] = count
+                totals[key]["received"] += received
+                totals[key]["posted"] += posted
+                totals[key]["opened"] += opened
+            return totals
+
+        android = summarize(Delivery)
+        ios = summarize(IosDelivery)
+        results = [dict(title=c.title, admin=c.admin, created=c.created.isoformat(),
+                        audience=len(c.audience) or "everyone", expanded=c.done,
+                        devices=android[c.id], ios=ios[c.id], platform=c.platform)
+                   for c in campaigns]
         return jsonify(results)
-    if not enabled():
-        return jsonify(error="FCM disabled"), 503
     data = request.get_json()
     if not isinstance(data, dict):
         return "", 400
@@ -829,6 +837,13 @@ def announcements():
         key = str(UUID(str(data.get("id"))))
     except ValueError:
         return "", 400
+    platform = data.get("platform", "android")
+    if platform not in ("android", "ios", "all"):
+        return jsonify(error="Invalid platform"), 400
+    if platform != "ios" and not enabled():
+        return jsonify(error="FCM disabled"), 503
+    if platform != "android" and not apple.outbox_enabled():
+        return jsonify(error="Apple push is not enabled"), 503
     if db.session.get(Campaign, key):
         return jsonify(id=key)
     title, body = data.get("title"), data.get("body")
@@ -846,7 +861,7 @@ def announcements():
         if len(targets) != len(set(names)):
             return jsonify(error="Unknown or suspended username"), 400
     admin = User.query.filter_by(username=get_jwt_identity()).one()
-    db.session.add(Campaign(id=key, admin=admin.id, title=title, body=body,
+    db.session.add(Campaign(id=key, platform=platform, admin=admin.id, title=title, body=body,
         audience=targets, urgent=data.get("urgent") is True,
         upper=db.session.query(db.func.max(User.id)).scalar()))
     db.session.commit()
